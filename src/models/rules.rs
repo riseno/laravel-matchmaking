@@ -186,7 +186,6 @@ impl RatingRule {
 
     /// The window after a wait of `waited`: `within + widen_by × ⌊waited ÷ every⌋`, never past
     /// `up_to`.
-    #[cfg_attr(not(test), expect(dead_code, reason = "step 2's matcher applies it"))]
     pub(crate) fn window(&self, waited: Duration) -> f64 {
         let steps = match self.every {
             Some(every) if !every.is_zero() => (waited.as_secs() / every.as_secs().max(1)) as f64,
