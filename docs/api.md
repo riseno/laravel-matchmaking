@@ -158,8 +158,8 @@ organization's own database, and only the organizations `matchmaking_organizatio
 and tickets sent back to searching list theirs after their commit, and a run that leaves one
 nothing to do takes it off. A ticket whose server died between its commit and that write waits
 unmatched until its TTL. One organization's failure doesn't stop the others' runs or prunes.
-Don't use `DatabasePerOrganization` with laravel-game-server 0.1.0: it refuses its match servers'
-registration there (README "Organizations"). `DatabasePerOrganization::new()` takes
+With `DatabasePerOrganization`, the `game-server` feature needs laravel-game-server 0.1.1 (README
+"Organizations"). `DatabasePerOrganization::new()` takes
 `.migrations(laravel_matchmaking::migrations())` beside your own `.migrations(..)`: each call adds
 a set.
 

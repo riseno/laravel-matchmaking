@@ -1,8 +1,12 @@
 # Changelog
 
-## 0.1.0 (unreleased)
+## 0.1.0
 
-The first release, on Laravel Rust 0.4.
+Released on 2026-12-20, the first release, on Laravel Rust 0.4.
+
+Matchmaking for games: players and parties join queues defined in code, the matcher puts them
+into matchups by skill rating and region with rules that widen as they wait, a hand-off places
+each matchup where it plays, and ratings update from the results.
 
 - **Queues defined in code**: `Queue::define(name)` with `teams(count, size)` or `players(min, max)`,
   the rules `Rating::within(..).widen_by(..).every(..).up_to(..)`, `Equal::on(..)` and
@@ -35,7 +39,8 @@ The first release, on Laravel Rust 0.4.
   without their ratings; a queue whose run fails doesn't stop the others; a queue may gain or lose
   its hand-off between deploys.
 - **The `game-server` feature**: `GameServerHandOff` allocates each matchup a match on
-  laravel-game-server 0.1, keyed by `matchup.id`, with each player's `Seat` as their seat;
+  laravel-game-server 0.1.1 (which also runs under `DatabasePerOrganization`), keyed by
+  `matchup.id`, with each player's `Seat` as their seat;
   `NoServerReady` is the routine retry. `MatchCompleted` marks the matchup `completed`
   (`completed_at`, its seats dropped), so the ticket route tells "you played" from "go and play",
   and records the players' ratings once per match; `MatchAbandoned` puts the tickets back at the

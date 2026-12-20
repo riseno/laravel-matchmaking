@@ -558,14 +558,10 @@ unmatched until its TTL, when the player's next join expires it and lists the or
 database fails doesn't keep the others from theirs.
 
 laravel-game-server keeps its tables in the central database, where `GameServerHandOff`
-allocates. **Don't use `DatabasePerOrganization` with laravel-game-server 0.1.0**: its
-organization guard refuses a match server's registration (`POST /game/servers` is a `500`), and
-`FleetKey::issue`, `fleet_key.revoke()` and `game-server:fleet-key` write in the organization's
-database. Isolation is one choice for the whole app, so with laravel-game-server 0.1.0 every
-organization shares the database. A test that does use a database for each organization issues an
-organization's key, or its `testing::ready_server`, on the central database with
-`central(|| without_organization_scope(FleetKey::issue("eu-ranked")))` inside the organization,
-and revokes one with `central(|| without_organization_scope(key.revoke().now()))`.
+allocates. **With a database for each organization it needs laravel-game-server 0.1.1**, which
+keeps its tables central by itself: a match server registers, and `FleetKey::issue`,
+`fleet_key.revoke()`, `game-server:fleet-key` and `testing::ready_server` work inside an
+organization, with no `central(..)`. Read your users in a listener with `central(|| User::find(id))`.
 
 ## Many app servers at once
 

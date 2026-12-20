@@ -544,8 +544,9 @@ async fn matchers_and_results_on_several_app_servers_at_once_place_and_rate_each
     }
 }
 
-/// With a database for each organization, laravel-game-server's tables are in the central one:
-/// the hand-off allocates there, and the match's end comes back to the organization's tickets.
+/// With a database for each organization, laravel-game-server's tables are in the central one: a
+/// match server registers, the hand-off allocates there, and the match's end comes back to the
+/// organization's tickets.
 #[cfg(feature = "organization")]
 #[tokio::test]
 async fn with_a_database_for_each_organization_the_match_is_central_and_its_end_comes_back() {
@@ -578,16 +579,22 @@ async fn with_a_database_for_each_organization_the_match_is_central_and_its_end_
             .unwrap()
         })
         .await;
-    cluster
+    // laravel-game-server 0.1.1 keeps its tables central by itself: a fleet key issued inside the
+    // organization, and a real match server registering over HTTP, need no `central(..)`.
+    let key = cluster
         .within(0, &acme, async || {
-            laravel_organization::central(|| {
-                laravel_organization::without_organization_scope(game_servers::ready_server(
-                    "eu-slow",
-                ))
-            })
-            .await
+            FleetKey::issue("eu-slow").await.unwrap().plain_text
         })
         .await;
+    let url = serve(&cluster).await;
+    let server = MatchServer::register(
+        Registration::new(&url, key)
+            .address("203.0.113.7")
+            .port("game", 7777),
+    )
+    .await
+    .unwrap();
+    server.ready().await.unwrap();
     let join = async |player: u64| {
         cluster
             .within(0, &acme, async || {
@@ -607,6 +614,7 @@ async fn with_a_database_for_each_organization_the_match_is_central_and_its_end_
         })
         .await;
     assert_eq!(assigned.status, MatchupStatus::Assigned);
+    assert_eq!(assigned.connection.unwrap()["server_id"], server.id());
 
     cluster.travel_to("2026-12-20T09:01:01Z");
     cluster.app().scope(game_servers::sweep).await;
@@ -623,12 +631,7 @@ async fn with_a_database_for_each_organization_the_match_is_central_and_its_end_
     // Back on the list of the organizations with work, so the next run plays them again.
     cluster
         .within(0, &acme, async || {
-            laravel_organization::central(|| {
-                laravel_organization::without_organization_scope(game_servers::ready_server(
-                    "eu-slow",
-                ))
-            })
-            .await
+            game_servers::ready_server("eu-slow").await
         })
         .await;
     cluster.app().scope(testing::run_matcher).await;

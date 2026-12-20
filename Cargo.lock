@@ -1588,9 +1588,9 @@ dependencies = [
 
 [[package]]
 name = "laravel-game-server"
-version = "0.1.0"
+version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b4321b9a1c7f9c1c320eab24918c3e8d889540954cb9a37d45f663160eb64d67"
+checksum = "3a75e423a22cb058e148bad81cbc29708989ed43f72cf868448e0bb932cce702"
 dependencies = [
  "laravel-game-server-client",
  "laravel-organization",
@@ -1605,9 +1605,9 @@ dependencies = [
 
 [[package]]
 name = "laravel-game-server-client"
-version = "0.1.0"
+version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8e8460294a61cfa81b99f12b450146d2137369b73abc1aad2a44b9470d621715"
+checksum = "bd4b7c85dadf8ce9dde5bd52850419b443c51e16a74d7c3d47233f288e5c9dab"
 dependencies = [
  "base64",
  "hmac",

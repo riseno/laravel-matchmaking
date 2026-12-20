@@ -3,7 +3,7 @@
 **The design of pass 1**: the public API, the tables, the HTTP route, the errors, what each call
 does and why. Written as the owner's rule 1 asks, before the code, and built in steps; where a
 step changed the design, its section says how and why. Where the shipped code differs, the
-README and `docs/api.md` win.
+README and `docs/api.md` win. It is kept as the design record of 0.1.0, not the reference.
 
 laravel-matchmaking is the third of the game back end crates and the glue between them: players
 and parties join queues, the matcher puts them into matchups by skill rating and region, and a
