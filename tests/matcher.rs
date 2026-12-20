@@ -573,6 +573,12 @@ async fn the_matcher_on_several_app_servers_at_once_puts_each_ticket_in_one_matc
 #[tokio::test]
 async fn cancels_and_joins_racing_the_matcher_end_one_way_or_the_other() {
     let cluster = cluster(4).await;
+    // A connection open on every server, so no run waits for its first one.
+    for server in 0..4 {
+        cluster
+            .on(server, async || Matchup::query().first().await.unwrap())
+            .await;
+    }
     let (mut cancelled, mut too_late) = (0, 0);
     for round in 0..4_u64 {
         let players = round * 1_000;
@@ -591,8 +597,9 @@ async fn cancels_and_joins_racing_the_matcher_end_one_way_or_the_other() {
                 Box::pin(async move {
                     match (i % 2, ticket) {
                         (0, Some(ticket)) => {
-                            // Some cancels wait, so the matcher wins some of the races.
-                            let wait = (i / 2 % 4) as u64 * 10;
+                            // Some cancels wait, up to longer than a run, so the matcher wins
+                            // some of the races.
+                            let wait = (i / 2 % 4) as u64 * 100;
                             tokio::time::sleep(std::time::Duration::from_millis(wait)).await;
                             Some(ticket.cancel().await)
                         }
