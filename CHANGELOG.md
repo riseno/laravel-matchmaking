@@ -1,0 +1,33 @@
+# Changelog
+
+## 0.1.0 (unreleased)
+
+The first release, on Laravel Rust 0.4.
+
+- **Queues defined in code**: `Queue::define(name)` with `teams(count, size)` or `players(min, max)`,
+  the rules `Rating::within(..).widen_by(..).every(..).up_to(..)`, `Equal::on(..)` and
+  `Overlap::on(..)` with `optional_after`, a ticket TTL, a rating system and a hand-off. Boot
+  refuses a queue that can't work, naming what to fix.
+- **Tickets**: `Matchmaking::queue(name).join(&player)` or a `Party::of([..])`, with regions in
+  order of preference and properties; one open ticket per player per queue on any number of app
+  servers (`AlreadyQueued`); `ticket.cancel()` (`AlreadyMatched` once matched); `Ticket::find`,
+  `ticket_of` and `ticket.matchup()`.
+- **The matcher**, `matchmaking:match` every second on every server, each queue under its own
+  lease: expiry, matchups built around the longest-waiting ticket with the rules, a shared region,
+  one backtrack and teams balanced by rating, claimed so no ticket is ever in two matchups, and
+  `MatchFound` through an outbox, at least once.
+- **The hand-off**: `impl HandOff` places a matchup where it plays, with a connection for every
+  player and a seat for each, encrypted with the app key, and `MatchAssigned`. A hand-off that
+  fails is retried until its timeout, then the tickets go back to the front, or expire with
+  `hand_off_failed` once their TTL runs out.
+- **Delivery**: `GET {MATCHMAKING_PATH}/tickets/{ticket}` for the session's player
+  (`.routes::<User>()`) and under `/api` for token clients (`.tokens::<G>()`), with each player's
+  own seat alone; `.broadcast()` sends `TicketUpdated` on `private-matchmaking.{player}`, which
+  `Matchmaking::channels::<User>` authorises.
+- **Ratings**: `Ratings::of` and `Ratings::record(queue, key).team(..)` with Glicko-2, Elo or
+  Weng-Lin from `skillratings`; a result applies once per key, and two results of one player at
+  once are both applied.
+- **`matchmaking:prune`**, daily: ended tickets, matchups, published events and result keys older
+  than `MATCHMAKING_PRUNE_AFTER_DAYS`.
+- **Testing**: `testing::run_matcher`, `assert_queued`, `assert_matched`, `assert_not_queued`.
+- Tested with several apps as servers on SQLite, PostgreSQL 16 and MySQL 8.4.

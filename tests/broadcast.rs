@@ -2,12 +2,12 @@
 //! authorised for that player alone, with the route's body without the seat.
 
 mod common;
-mod delivery;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use common::{Cluster, User, application, cluster_with, queues, user};
-use delivery::{assigned, duel, matched, signing_in};
+use common::{
+    Cluster, User, application, assigned, cluster_with, duel, matched, queues, signing_in, user,
+};
 use laravel::broadcast::{self, BroadcastFake};
 use laravel::db::{self, col, values};
 use laravel::event::Event;
@@ -58,15 +58,19 @@ async fn publish<E: DeserializeOwned + Send + Sync + 'static>(cluster: &Cluster,
         .await;
 }
 
-/// The `TicketUpdated` payloads `fake` recorded, by channel, in order.
+/// The `TicketUpdated` payloads `fake` recorded, with their channels, in the channels' order: a
+/// matchup's tickets go out in their ids' order, which two ULIDs of one millisecond don't keep.
 fn sent(fake: &BroadcastFake) -> Vec<(String, Value)> {
-    fake.broadcast_named("TicketUpdated")
+    let mut sent: Vec<(String, Value)> = fake
+        .broadcast_named("TicketUpdated")
         .into_iter()
         .map(|sent| {
             assert!(sent.queued, "through the queue, as every broadcast");
             (sent.channels.join(" "), sent.payload)
         })
-        .collect()
+        .collect();
+    sent.sort_by(|a, b| a.0.cmp(&b.0));
+    sent
 }
 
 /// The route's body of `ticket` for `player`, without the seat.

@@ -39,11 +39,7 @@ pub(crate) struct TicketsEnded {
 
 /// Broadcast `tickets` of `organization_id` to their players as they are now, with
 /// `.broadcast()`; nothing without it. Inside a transaction it waits for the commit, as an event
-/// does.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "step 5 calls it from the matcher's expiry")
-)]
+/// does. Expiry and a failed hand-off call it.
 pub(crate) async fn tickets_ended(organization_id: i64, tickets: &[Ulid]) {
     let ended = TicketsEnded {
         organization_id,
@@ -142,7 +138,7 @@ mod tests {
     use crate::models::ticket::expire;
 
     #[tokio::test]
-    async fn tickets_that_ended_go_to_their_players_with_broadcast_alone() {
+    async fn tickets_that_expire_go_to_their_players_with_broadcast_alone() {
         for (provider, sends) in [(queues().broadcast(), 1), (queues(), 0)] {
             let cluster = cluster_of(1, provider).await;
             cluster.travel_to("2026-12-20T09:00:00Z");
@@ -158,7 +154,9 @@ mod tests {
                     expire(0, "duel", None, laravel::now().timestamp())
                         .await
                         .unwrap();
-                    tickets_ended(0, &[ticket.id]).await;
+                    expire(0, "duel", Some(ticket.id), laravel::now().timestamp())
+                        .await
+                        .unwrap();
                     fake.broadcast_named("TicketUpdated")
                 })
                 .await;

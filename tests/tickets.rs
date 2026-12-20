@@ -8,7 +8,7 @@ use std::collections::BTreeSet;
 use common::{Cluster, User, cluster, error, user};
 use laravel::db::{self, col, values};
 use laravel::str::Ulid;
-use laravel::time::{Timestamp, ToSpan};
+use laravel::time::Timestamp;
 use laravel_matchmaking::PendingJoin;
 use laravel_matchmaking::prelude::*;
 use serde_json::json;
@@ -54,7 +54,8 @@ async fn matched(cluster: &Cluster, ticket: &Ticket) -> Ulid {
 #[tokio::test]
 async fn a_player_joins_a_queue_and_finds_their_ticket_again() {
     let cluster = cluster(2).await;
-    cluster.travel_to("2026-12-20T09:00:00Z");
+    // Nanoseconds, as Linux's clock has: the ticket keeps the microseconds every database keeps.
+    cluster.travel_to("2026-12-20T09:00:00.123456789Z");
     let ticket = cluster
         .on(0, async || {
             Matchmaking::queue("duel")
@@ -73,9 +74,13 @@ async fn a_player_joins_a_queue_and_finds_their_ticket_again() {
     assert_eq!(ticket.properties["mode"], "ranked");
     assert_eq!(ticket.reason, None);
     assert_eq!(ticket.matchup_id, None);
-    let at: Timestamp = "2026-12-20T09:00:00Z".parse().unwrap();
+    let at: Timestamp = "2026-12-20T09:00:00.123456Z".parse().unwrap();
     assert_eq!(ticket.created_at, at);
-    assert_eq!(ticket.expires_at, at + 60.seconds(), "the duel's TTL");
+    let expires: Timestamp = "2026-12-20T09:01:00Z".parse().unwrap();
+    assert_eq!(
+        ticket.expires_at, expires,
+        "the duel's TTL, from the second"
+    );
 
     let again = cluster
         .on(1, async || Ticket::find(ticket.id).await.unwrap().unwrap())
@@ -497,28 +502,46 @@ async fn many_players_joining_at_once_on_several_app_servers_each_get_a_ticket()
 }
 
 #[tokio::test]
-async fn joins_at_once_past_a_stale_ticket_expire_it_once_and_make_one_ticket() {
+async fn joins_at_once_past_a_stale_ticket_expire_it_once_and_make_one_ticket_each() {
     let cluster = cluster(4).await;
     cluster.travel_to("2026-12-20T09:00:00Z");
-    let stale = cluster.on(0, async || ranked(&[7, 9]).await.unwrap()).await;
-    cluster.travel_to("2026-12-20T09:10:00Z");
-    let results = cluster
-        .race(16, |i| {
-            Box::pin(async move { ranked(&[7 + 2 * (i as u64 % 2)]).await })
+    let party: Vec<User> = (1..=6).map(user).collect();
+    let stale = cluster
+        .on(0, async || {
+            Matchmaking::queue("brawl")
+                .join(Party::of(&party))
+                .property("maps", ["dust"])
+                .await
+                .unwrap()
         })
         .await;
+    cluster.warm().await;
+    cluster.travel_to("2026-12-20T09:10:00Z");
+    // Each player of the stale party joins 8 times: every join reads the stale ticket at once.
+    let results = cluster
+        .race(48, |i| {
+            Box::pin(async move {
+                Matchmaking::queue("brawl")
+                    .join(&user(1 + i as u64 % 6))
+                    .property("maps", ["dust"])
+                    .await
+            })
+        })
+        .await;
+    for refused in results.iter().filter_map(|result| result.as_ref().err()) {
+        assert!(refused.is_already_queued(), "{refused}");
+    }
     let tickets: Vec<&Ticket> = results
         .iter()
         .filter_map(|result| result.as_ref().ok())
         .collect();
-    assert_eq!(tickets.len(), 2, "one each for players 7 and 9");
-    for refused in results.iter().filter_map(|result| result.as_ref().err()) {
-        assert!(refused.is_already_queued(), "{refused}");
-    }
+    assert_eq!(tickets.len(), 6, "one each for players 1 to 6");
     let stale = cluster
         .on(0, async || Ticket::find(stale.id).await.unwrap().unwrap())
         .await;
     assert_eq!(stale.status, TicketStatus::Expired);
-    assert_eq!(open_rows(&cluster, "7").await, 1);
-    assert_eq!(open_rows(&cluster, "9").await, 1);
+    assert_eq!(stale.reason, Some(TicketReason::NoMatch));
+    for player in 1..=6 {
+        assert_eq!(open_rows(&cluster, &player.to_string()).await, 1);
+    }
 }

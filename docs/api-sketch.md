@@ -1,9 +1,9 @@
 # API sketch
 
-**This is the design every step of pass 1 builds against**: the public API, the tables, the HTTP
-route, the errors, what each call does and why. Written as the owner's rule 1 asks, before the
-code. `✓` marks what the foundation built; the steps build the rest, each named on its section.
-Where the shipped code differs, the README and `docs/api.md` win.
+**The design of pass 1**: the public API, the tables, the HTTP route, the errors, what each call
+does and why. Written as the owner's rule 1 asks, before the code, and built in steps; where a
+step changed the design, its section says how and why. Where the shipped code differs, the
+README and `docs/api.md` win.
 
 laravel-matchmaking is the third of the game back end crates and the glue between them: players
 and parties join queues, the matcher puts them into matchups by skill rating and region, and a
@@ -26,7 +26,8 @@ providers.add(                                                       // src/app.
                 .hand_off(PeerToPeer),                               // or the game-server feature's
         )
         .queue(Queue::define("free-for-all").players(4, 8).rule(Overlap::on("maps")))
-        .routes::<User>(),                                           // GET /matchmaking/tickets/{ticket}
+        .routes::<User>()                                            // GET /matchmaking/tickets/{ticket}
+        .broadcast(),                                                // TicketUpdated to each player
 );
 // impl Matchable for User {}
 
@@ -90,24 +91,24 @@ matches, an "Accept match" step.
 - **`MatchmakingError`** checks (`is_already_queued()`, ..) share no name with
   laravel-game-server's or laravel-leaderboard's, so all three can be in scope.
 
-## Setup (foundation, ✓)
+## Setup
 
 ```rust,ignore
-MatchmakingServiceProvider::new() -> Self                                      // ✓
-    .queue(Queue) -> Self                                                      // ✓ boot refuses two of one name
-    .routes::<U: Matchable + Authenticatable>() -> Self                        // ✓ setter; the route is step 4's
-    .tokens::<G: RequestGuard<User: Matchable>>() -> Self                      // ✓ setter; step 4
-    .middleware(impl IntoMiddleware) -> Self                                       // ✓ setter; step 4
-    .broadcast() -> Self                                                       // ✓ setter; step 4
+MatchmakingServiceProvider::new() -> Self
+    .queue(Queue) -> Self                                                      // boot refuses two of one name
+    .routes::<U: Matchable + Authenticatable>() -> Self                        // the ticket route, web group
+    .tokens::<G: RequestGuard<User: Matchable>>() -> Self                      // the same under /api, no session
+    .middleware(impl IntoMiddleware) -> Self                                   // in front of both
+    .broadcast() -> Self                                                       // TicketUpdated to each player
 
-Queue::define(name: impl Into<String>) -> Queue                                // ✓
-Queue .teams(count: u32, size: u32)                                            // ✓ `count` teams of `size` players
-      .players(min: u32, max: u32)                                             // ✓ free-for-all: min to max players
-      .rule(impl Into<Rule>)                                                   // ✓ Rating, Equal or Overlap
-      .ticket_ttl(impl Into<ExactDuration>)                                    // ✓ 5 minutes unless set
-      .ratings(impl Into<RatingSystem>)                                        // ✓ Glicko2::new() unless set
-      .hand_off(impl HandOff)                                                  // ✓ none: tickets stop at matched
-      .hand_off_timeout(impl Into<ExactDuration>)                              // ✓ 30 s unless set
+Queue::define(name: impl Into<String>) -> Queue
+Queue .teams(count: u32, size: u32)                                            // `count` teams of `size` players
+      .players(min: u32, max: u32)                                             // free-for-all: min to max players
+      .rule(impl Into<Rule>)                                                   // Rating, Equal or Overlap
+      .ticket_ttl(impl Into<ExactDuration>)                                    // 5 minutes unless set
+      .ratings(impl Into<RatingSystem>)                                        // Glicko2::new() unless set
+      .hand_off(impl HandOff)                                                  // none: tickets stop at matched
+      .hand_off_timeout(impl Into<ExactDuration>)                              // 30 s unless set
 ```
 
 Boot refuses, with an error that names the queue and what to fix:
@@ -123,17 +124,17 @@ Boot refuses, with an error that names the queue and what to fix:
   `up_to` below `within`, an `optional_after` outside 1 s to 1 hour;
 - a `MATCHMAKING_*` setting out of range.
 
-### Rules (foundation ✓ for the builders and their checks; step 2 for what they do)
+### Rules
 
 ```rust,ignore
-Rating::within(points: f64) -> RatingRule                                      // ✓
-RatingRule .widen_by(points: f64) .every(impl Into<ExactDuration>) .up_to(points: f64)   // ✓
-Equal::on(property: impl Into<String>) -> EqualRule                            // ✓
-Overlap::on(property: impl Into<String>) -> OverlapRule                        // ✓
-every rule .optional_after(impl Into<ExactDuration>)                           // ✓ PlayFab's SecondsUntilOptional
+Rating::within(points: f64) -> RatingRule
+RatingRule .widen_by(points: f64) .every(impl Into<ExactDuration>) .up_to(points: f64)
+Equal::on(property: impl Into<String>) -> EqualRule
+Overlap::on(property: impl Into<String>) -> OverlapRule
+every rule .optional_after(impl Into<ExactDuration>)                           // PlayFab's SecondsUntilOptional
 ```
 
-A matchup is built around its **anchor**, its longest-waiting ticket (step 2):
+A matchup is built around its **anchor**, its longest-waiting ticket:
 
 - **`Rating`**: the spread of the matchup's ticket ratings (the highest minus the lowest) is at
   most the anchor's window: `within + widen_by × ⌊wait ÷ every⌋`, never past `up_to`. A ticket's
@@ -143,27 +144,29 @@ A matchup is built around its **anchor**, its longest-waiting ticket (step 2):
 - **`Overlap::on(p)`**: every ticket's property `p` is a list, and the lists share one element at
   least. The matchup's `properties[p]` is the shared elements, in the anchor's order.
 - **`.optional_after(span)`**: once the anchor has waited `span`, the rule no longer applies to
-  its matchup. A `Rating` rule is optional then too.
+  its matchup, and adds nothing to its `properties` (the tickets' values may differ). A `Rating`
+  rule is optional then too.
 - **Regions** are part of every queue, not a rule: tickets share a region, or have none (a ticket
   without regions takes any). The matchup's region is the first of the anchor's regions that
-  every ticket with regions has, `None` when none has any. The hand-off allocates there.
+  every ticket with regions has, `None` when none has any; with an anchor that has none, the
+  order is the first ticket's that has some, oldest first. The hand-off allocates there.
 - **A rule's property is required**: a join without it is `Invalid`, naming the property, so a
   ticket can't miss a rule silently. A ticket may carry other properties too; the hand-off reads
   them.
 
-### Settings (`MatchmakingConfig`, ✓)
+### Settings (`MatchmakingConfig`)
 
 | Variable | Default | What it sets |
 | --- | --- | --- |
-| `MATCHMAKING_PATH` | `/matchmaking` | Where the ticket route is (step 4) |
-| `MATCHMAKING_PRUNE_AFTER_DAYS` | `7` | How long `matchmaking:prune` keeps a ticket that ended and a matchup (step 4): 1 to 3,650 |
+| `MATCHMAKING_PATH` | `/matchmaking` | Where the ticket route is |
+| `MATCHMAKING_PRUNE_AFTER_DAYS` | `7` | How long `matchmaking:prune` keeps a ticket that ended, a matchup, a published event and a result key: 1 to 3,650 |
 
-## Players and parties (foundation, ✓)
+## Players and parties
 
 ```rust,ignore
-pub trait Matchable: Model {}                                                  // ✓ impl Matchable for User {}
-Party::of(players: impl IntoIterator<Item = &M>) -> Party   where M: Matchable  // ✓
-impl<M: Matchable> From<&M> for Party; impl From<&Party> for Party             // ✓ join takes either
+pub trait Matchable: Model {}                                                  // impl Matchable for User {}
+Party::of(players: impl IntoIterator<Item = &M>) -> Party   where M: Matchable
+impl<M: Matchable> From<&M> for Party; impl From<&Party> for Party             // join takes either
 ```
 
 A player's id is its model's key as text: `7` for a `u64` key, the ULID for a `Ulid` key, 1 to
@@ -171,22 +174,22 @@ A player's id is its model's key as text: `7` for a `u64` key, the ULID for a `U
 laravel-game-server's matches and results carry, so ratings from a result need no mapping. One
 model a queue: two models whose keys are equal are one player.
 
-## Tickets (foundation, ✓)
+## Tickets
 
 ```rust,ignore
-Matchmaking::queue(name: impl Into<String>) -> Matchmaking                     // ✓ no I/O
-Matchmaking .join(impl Into<Party>) -> PendingJoin                             // ✓
-PendingJoin .regions(impl IntoIterator<Item: Into<String>>)                    // ✓ in order of preference
-            .property(key: impl Into<String>, value: impl Into<serde_json::Value>)   // ✓
-            .await -> laravel::Result<Ticket>                                  // ✓
-Matchmaking .ticket_of(&impl Matchable).await -> laravel::Result<Option<Ticket>>     // ✓ the player's latest
-Ticket::find(id: Ulid).await -> laravel::Result<Option<Ticket>>                // ✓
-ticket.cancel().await -> laravel::Result<Ticket>                               // ✓
-ticket.matchup().await -> laravel::Result<Option<Matchup>>                     // ✓
+Matchmaking::queue(name: impl Into<String>) -> Matchmaking                     // no I/O
+Matchmaking .join(impl Into<Party>) -> PendingJoin
+PendingJoin .regions(impl IntoIterator<Item: Into<String>>)                    // in order of preference
+            .property(key: impl Into<String>, value: impl Into<serde_json::Value>)
+            .await -> laravel::Result<Ticket>
+Matchmaking .ticket_of(&impl Matchable).await -> laravel::Result<Option<Ticket>>     // the player's latest
+Ticket::find(id: Ulid).await -> laravel::Result<Option<Ticket>>
+ticket.cancel().await -> laravel::Result<Ticket>
+ticket.matchup().await -> laravel::Result<Option<Matchup>>                     // by the ticket's matchup_id
 Ticket { id, organization_id, queue, status, reason, players, rating, regions, properties,
-         matchup_id, team, created_at, expires_at, ended_at }                  // ✓ Serialize
-TicketStatus { Searching, Matched, Assigned, Cancelled, Expired }              // ✓
-TicketReason { NoMatch, HandOffFailed }, .message()                            // ✓
+         matchup_id, team, created_at, expires_at, ended_at }                  // Serialize
+TicketStatus { Searching, Matched, Assigned, Cancelled, Expired }
+TicketReason { NoMatch, HandOffFailed }, .message()
 ```
 
 **Join** checks the request, then writes one row per player in one transaction:
@@ -204,20 +207,25 @@ TicketReason { NoMatch, HandOffFailed }, .message()                            /
   `insert_or_ignore`, so two joins of one player wait on the index and one of them writes nothing:
   that one is `AlreadyQueued { queue, player, ticket_id }` (`409`), naming the open ticket. The
   order keeps two parties that share players from deadlocking; MySQL's deadlocks retry.
-- A ticket past its TTL that the matcher hasn't expired yet doesn't block: the join expires it
-  (`no_match`) and writes the new one.
+- A ticket past its TTL that the matcher hasn't expired yet doesn't block: the join rolls back,
+  expires it (`no_match`) in a transaction of its own, and writes the new one. It used to expire
+  it while holding the blocking row's shared lock, and every join of a stale party's players then
+  deadlocked upgrading that lock: PostgreSQL finds each deadlock a second later, so 48 joins at
+  once past a party of six took 175 s and 46 failed.
+- The ticket's times are cut to the microsecond, as every database keeps them, so the ticket a
+  join answers is the one `Ticket::find` reads back on Linux's nanosecond clock too.
 
 **Open** means `searching`, or `matched` in a queue with a hand-off. A ticket's status moves
 only by conditional `UPDATE`s of all its rows at once, so its rows never disagree:
 
 | From | To | When | Who |
 | --- | --- | --- | --- |
-| `searching` | `matched` | the matcher claims it into a matchup | step 2 |
-| `searching` | `cancelled` | `ticket.cancel()` | ✓ |
-| `searching` | `expired` (`no_match`, or `hand_off_failed` if a hand-off of it failed before) | its TTL passed | ✓ join; step 2 the matcher |
-| `matched` | `assigned` | its matchup's hand-off answered | step 2 |
-| `matched` | `searching` | its matchup's hand-off timed out: back at the front, keeping its wait and TTL, `reason` set to `hand_off_failed` | step 2 |
-| `matched` | `expired` (`hand_off_failed`) | its TTL passed while its matchup's hand-off kept failing | step 2 |
+| `searching` | `matched` | the matcher claims it into a matchup | the matcher |
+| `searching` | `cancelled` | `ticket.cancel()` | the player |
+| `searching` | `expired` (`no_match`, or `hand_off_failed` if a hand-off of it failed before) | its TTL passed | the join, or the matcher |
+| `matched` | `assigned` | its matchup's hand-off answered | the matcher |
+| `matched` | `searching` | its matchup's hand-off timed out: back at the front, keeping its wait and TTL, `reason` set to `hand_off_failed` | the matcher |
+| `matched` | `expired` (`hand_off_failed`) | its TTL passed while its matchup's hand-off kept failing | the matcher |
 
 The TTL bounds the retries: a ticket whose matchup's hand-off keeps failing until its TTL runs
 out ends `expired` with `reason` `hand_off_failed`, which a client shows as
@@ -231,26 +239,26 @@ ticket, it's `AlreadyMatched { ticket_id, matchup_id }` (`409`): the player goes
 that's cancelled or expired already answers as it is, so a cancel racing the TTL, or a retry, is
 `Ok`.
 
-## The matcher (step 2)
+## The matcher
 
 ```text
 matchmaking:match        every second, on every app server; each queue under its own lease
 ```
 
 ```rust,ignore
-pub trait HandOff: Send + Sync + 'static {                                     // ✓ the seam
+pub trait HandOff: Send + Sync + 'static {                                     // the seam
     fn hand_off(&self, matchup: &Matchup) -> impl Future<Output = laravel::Result<Assignment>> + Send;
 }
-Assignment::new(connection: serde_json::Value) -> Assignment                   // ✓ what every player gets
-Assignment .seat(player: impl ToString, seat: serde_json::Value)               // ✓ what one player alone gets
+Assignment::new(connection: serde_json::Value) -> Assignment                   // what every player gets
+Assignment .seat(player: impl ToString, seat: serde_json::Value)               // what one player alone gets
 Matchup { id, organization_id, queue, status, region, teams, players, tickets, properties,
           connection, hand_off_attempts, hand_off_until, last_error, found_at, assigned_at,
-          created_at, updated_at }                                             // ✓ model
-matchup.seat(player: &str) -> Option<&serde_json::Value>                      // ✓ a player's own seat
-Team { players: Vec<String>, rating: f64 }                                     // ✓
-MatchFound { matchup }                                                          // ✓ type; step 2 sends it
-MatchAssigned { matchup }                                                       // ✓ type; step 2 sends it
-testing::run_matcher().await                                                   // step 2: one run of every queue, now
+          created_at, updated_at }                                             // model
+matchup.seat(player: &str) -> Option<&serde_json::Value>                      // a player's own seat
+Team { players: Vec<String>, rating: f64 }                                     // rating: the players' mean
+MatchFound { matchup }
+MatchAssigned { matchup }
+testing::run_matcher().await                                                   // one run of every queue, now
 ```
 
 Each run, for each queue and each organization with work in it:
@@ -264,39 +272,53 @@ Each run, for each queue and each organization with work in it:
    lease picks one runner, so different queues can run on different servers at once. The lease is
    for efficiency: correctness never depends on it (below).
 2. **Expiry**: `searching` tickets past their TTL become `expired`
-   (`reason = COALESCE(reason, 'no_match')`), in one statement. A matchup whose hand-off is past
-   its timeout, or one of whose tickets is past its TTL, `fails`: in one transaction its tickets
-   past their TTL expire (`hand_off_failed`) and the others go back to `searching`.
+   (`reason = COALESCE(reason, 'no_match')`), in one statement, in a transaction so MySQL's
+   deadlock with a party's cancel retries. A matchup whose hand-off is past its timeout, or one of
+   whose tickets is past its TTL, `fails`: in one transaction its tickets past their TTL expire
+   (`hand_off_failed`) and the others go back to `searching`, logged once at `warn`. With
+   `.broadcast()`, both tell their players after the commit.
 3. **Hand-offs left over** from an earlier run (a crash, an error): each `found` matchup whose
    hand-off is due, oldest first.
 4. **Matching**: the queue's `searching` tickets, oldest first, up to 1,000 rows a run, grouped
    by ticket. For each anchor not yet used this run, in order: the tickets that the rules allow
    with it, oldest first, are added while the matchup stays within the rules and can still be
-   filled; a party that can't fit ends the fill for its team. When the fill stalls before the
+   filled; a ticket that breaks a rule or has no room is passed over. When the fill stalls before the
    matchup is full, **one backtrack**: the last ticket added comes out and the fill goes on with
    the tickets after it. Full (teams: every team exactly `size`; free-for-all: `max`, or `min` or
    more once the candidates run out), it's a matchup; otherwise the anchor waits for the next run.
+   A ticket whose rows the 1,000-row limit cut waits whole for the next run: with half its rows
+   its claim would fail and take its matchup's other tickets with it.
 5. **Teams balanced by rating**: the tickets go to teams largest party first, then highest rating,
-   each to the team with the lowest total rating that has room for it. Free-for-all: one team per
-   ticket.
+   each to the team with the lowest total rating that has room for it; a ticket is added only if
+   that still places every ticket. Free-for-all: one team per ticket. A team's `rating` is its
+   players' mean.
 6. **The claim**, in one transaction per matchup: insert the matchup (`found`), then one
    conditional `UPDATE` of the tickets' rows from `searching` to `matched` (with the matchup and
    each row's team), which **must count every row of every ticket, or the transaction rolls back**
    (a ticket cancelled or claimed by another run meanwhile), and the outbox row for `MatchFound`.
-   In a queue without a hand-off, the claim clears `queued`.
+   In a queue without a hand-off, the claim clears `queued`, and the matchup stays `found`, final.
 7. **After the commit**: `MatchFound` (through the outbox, at least once), then the hand-off.
+   The outbox row is claimed for 60 s, the matchup read again, the event dispatched, then marked
+   published; a listener's error stays in `last_error`, and **fails `matchmaking:match`** once
+   every queue ran (the coordinator's call), so `schedule:run` reports it; the row goes out again
+   after its minute either way. Each run also publishes up to 200 rows earlier runs left.
 8. **The hand-off**: `hand_off(&matchup)` outside any transaction, under the matchup's own lease
-   (`locked_until`), so one runner calls it at a time. Its `Assignment` is written in one
+   (`locked_until`, up to `hand_off_until`, the call's own bound under `task::timeout`), so one
+   runner calls it at a time; a server that dies mid-call leaves the matchup to fail at its
+   timeout. A run's hand-offs go one after another. Its `Assignment` is written in one
    transaction: the matchup `assigned` with its connection and seats (the seats encrypted with
    the app key: they're the players' bearer credentials, such as join tokens), its tickets'
-   rows `assigned` with `queued` cleared, and the outbox row for `MatchAssigned`. An error is kept
-   in `last_error`, counted in `hand_off_attempts`, logged at `debug` (a busy fleet's
+   rows `assigned` with `queued` cleared (counted: a matchup that failed meanwhile rolls it back;
+   `assigned_at` and `ended_at` are the clock when it answered),
+   and the outbox row for `MatchAssigned`. A seat for a player not in the matchup is the
+   hand-off's bug: the assignment is refused and kept in `last_error`. `hand_off_attempts` counts
+   every call. An error is kept in `last_error` (one line, 1,000 characters), logged at `debug` (a busy fleet's
    `NoServerReady` is routine), never reported; the next run tries again until
-   `hand_off_until` (`found_at` + the queue's hand-off timeout), when the matchup fails (step 2,
-   logged once at `warn`). It's called at least once per matchup, so a hand-off keys what it does
+   `hand_off_until` (`found_at` + the queue's hand-off timeout), when the matchup fails (logged
+   once at `warn`). It's called at least once per matchup, so a hand-off keys what it does
    by `matchup.id`: laravel-game-server's allocation key.
 
-## Ratings (step 3)
+## Ratings
 
 ```rust,ignore
 Ratings::of(&impl Matchable, queue).await -> laravel::Result<PlayerRating>     // the start rating if none
@@ -304,11 +326,12 @@ Ratings::record(queue, result_key: impl Into<String>) -> PendingRatings
 PendingRatings .team(players: impl IntoIterator<Item = &M>, place: u32)        // place 1 is first; ties share
                .place(&impl Matchable, place: u32)                             // a team of one
                .await -> laravel::Result<Recorded { applied: bool, ratings: Vec<PlayerRating> }>
+               // ratings: in the order the result named its players, team by team
 PlayerRating { id, organization_id, queue, player_id, rating, deviation, volatility, games,
-               created_at, updated_at }                                        // ✓ model
-Glicko2::new() .tau(f64)                                                       // ✓ the default system
-Elo::new() .k(f64)                                                             // ✓
-WengLin::new() .beta(f64)                                                      // ✓
+               created_at, updated_at }                                        // model
+Glicko2::new() .tau(f64)                                                       // the default system
+Elo::new() .k(f64)
+WengLin::new() .beta(f64)
 ```
 
 - One rating per player and queue in `matchmaking_ratings`, updated with `skillratings` (0.29):
@@ -316,23 +339,31 @@ WengLin::new() .beta(f64)                                                      /
   Weng-Lin (25, uncertainty 25 ÷ 3). `deviation` is Weng-Lin's uncertainty; Elo has none.
 - **A result applies once**: its key (`result_key`, such as laravel-game-server's match id) is
   inserted first into `matchmaking_results`, unique on `(organization_id, queue, result_key)`;
-  a repeat writes nothing and answers `applied: false`, so laravel-game-server's at-least-once
-  `MatchCompleted` can feed it.
+  a repeat writes nothing and answers `applied: false` with the named players' ratings as they
+  are, so laravel-game-server's at-least-once `MatchCompleted` can feed it. MySQL's default
+  collation compares keys without case, so keys that differ only in case are one result there.
 - **Two results of one player at once are both applied**: in the result's transaction, the
-  players' rating rows are written first if missing (`insert_or_ignore`, in player id order),
-  then locked `FOR UPDATE` in player id order, read, computed and written. The fixed order keeps
-  two results from deadlocking; MySQL's deadlocks retry.
+  players' rating rows are written first if missing, in player id order, by an upsert that
+  changes nothing, then locked `FOR UPDATE` one statement each in player id order, read,
+  computed and written (`games + 1`). The fixed order keeps two results from deadlocking. Not
+  `insert_or_ignore`: MySQL's `INSERT IGNORE` takes a shared lock on the duplicate it ignores, so
+  two results of one player deadlocked upgrading it past the retries. The locking read
+  stays, as MySQL's repeatable read would otherwise read the row from the transaction's snapshot.
 - **Teams and free-for-all**: Weng-Lin rates any number of teams at once
   (`weng_lin_multi_team`). Glicko-2 and Elo rate pairs, so each player is rated against every
   other team as one opponent (the team's mean rating, and for Glicko-2 the root mean square of its
-  deviations), all of it as one rating period (`glicko2_rating_period`), or for Elo the sum of the
-  pairs' changes. A lower place wins; an equal place is a draw.
-- `Invalid` for no players, one team, a player twice, a place of 0, or a key over 128
-  characters; `UnknownQueue`.
+  deviations, and its mean volatility), all of it as one rating period (`glicko2_rating_period`),
+  or for Elo the sum of the pairs' changes, each from the rating before the result. A lower place
+  wins; an equal place is a draw. Elo writes `deviation` and `volatility` as 0.
+- `UnknownQueue` first; then `Invalid` for no players, a team of no players (a team's mean needs
+  one), one team, a place of 0, a player twice, or a key that's empty, over 128 characters or has
+  a control character (the developer's message gives the key's length, not the key).
+- A result is written at the microsecond, as the databases keep it, so its answer is what a read
+  or a repeat answers.
 - With the `game-server` feature (later step), a listener on laravel-game-server's
   `MatchCompleted` records the queue's matchup by the game match's id.
 
-## Delivery (step 4)
+## Delivery
 
 ```text
 GET {MATCHMAKING_PATH}/tickets/{ticket}            the signed-in player's ticket, or 404 unknown_ticket
@@ -341,26 +372,43 @@ GET {MATCHMAKING_PATH}/tickets/{ticket}            the signed-in player's ticket
               "matchup": {"id": "01k7..", "region": "eu", "teams": [{"players": ["7", "9"], "rating": 1512.0}, ..],
                           "connection": {"address": "203.0.113.7", "ports": {"game": 7777}},
                           "seat": {"token": "v1...."}}}}
+404 {"message": "We can't find that ticket.", "error": "unknown_ticket", "ticket_id": ".."}
 ```
 
 ```rust,ignore
 .routes::<User>()            // in the `web` group: the app's session guard signs the player in
 .tokens::<GameTokens>()      // the same route under /api, behind Authenticate::via::<G>(), no session
 .middleware(Throttle::per_minute(120))      // route middleware in front of both
-.broadcast()                 // TicketUpdated on private-matchmaking.{player}, each player their own seat
-testing::assert_queued(&user, queue), assert_matched, assert_not_queued   // step 4
+.broadcast()                 // TicketUpdated on private-matchmaking.{player}, without the seat
+Matchmaking::channels::<User>(channel)   // in the app's channels file: the player alone may listen
+testing::assert_queued(&user, queue), assert_matched, assert_not_queued
 ```
 
 - The route answers only a ticket the signed-in player is on: any other id, or one that isn't a
   ULID, is `404 unknown_ticket`, so ids can't be probed. A player sees their own `seat` alone.
+  `matchup` is `null` unless the ticket is `matched` or `assigned`; `connection` and `seat` are
+  `null` until it's assigned, a stable shape for typed clients. A guest is laravel's own `401`.
 - Polling is the baseline; broadcasting is an extra (Laravel Rust's Reverb server is local-only;
   production needs a Pusher-protocol server). `TicketUpdated { player, ticket }` is broadcast
-  per player when their ticket is matched, assigned or expires, with the same body as the route.
+  per player when their ticket is matched, assigned, sent back to searching or expires, with the
+  route's body **without the seat**: a queued broadcast keeps its payload in plain text in the
+  job, and the `log` connection writes it at `info`, so the client reads its seat from the route
+  (the coordinator's call). It's queued (`send`), so the matcher never waits on Reverb.
+- The channel is authorised in the app's own channels file, `Matchmaking::channels::<User>`:
+  Laravel Rust 0.4 has one `POST /broadcasting/auth`, the app's, and no way for a package to add a
+  channel to it (the coordinator's call). Token clients poll.
+- A broadcast never fails its event: a read, a send or a channel name that can't be one is logged
+  at `warn` and the event goes on, since package listeners run before the app's and an error
+  would skip the app's `MatchFound` listener. A player whose id a channel name can't hold
+  (outside `A-Z a-z 0-9 _ - = @ , . ;`, or with a `.`, which `matchmaking.{player}` can't match)
+  polls. It sends the tickets as they are then, read fresh.
 - The token routes are in the `api` group, so a poll starts no session and sets no cookie
   (laravel-leaderboard's dogfood finding 11).
 - `matchmaking:prune`, daily on every server (each statement is idempotent): tickets that ended
   and matchups made more than `MATCHMAKING_PRUNE_AFTER_DAYS` ago, published outbox rows and
-  result keys of that age, 1,000 a statement. Ratings stay.
+  result keys of that age, 1,000 a statement (ids read, then deleted with the age condition
+  again), across organizations. Ratings stay. A party's rows can go in two statements, and a
+  matchup up to its tickets' TTL before them; a result key pruned lets that result apply again.
 
 ## The game-server and organization features (a later step)
 
@@ -370,13 +418,15 @@ testing::assert_queued(&user, queue), assert_matched, assert_not_queued   // ste
   `Seat` as their seat; `NoServerReady` is the routine retry above. A listener on `MatchCompleted`
   records the ratings, keyed by the game match's id, and one on `MatchAbandoned` puts its tickets
   back to `searching`.
+- **`organization`** also puts the organization in the channel (`matchmaking.{organization}.{player}`)
+  or checks it in the channel's callback: two organizations' players of one id would share it.
 - **`organization`**, once laravel-organization 0.3.0 is out: queues' tickets, matchups and
   ratings per organization. Every table has `organization_id` (`0` without the feature) and every
-  index starts with it; every call goes through `current_organization()` (✓, `0` today). With
+  index starts with it; every call goes through `current_organization()` (`0` today). With
   the feature it fails closed with no organization current (`Config`), as laravel-leaderboard
   and laravel-game-server do; the matcher runs each organization's queue as that organization.
 
-## Errors (foundation, ✓)
+## Errors
 
 | Variant | Status | Code |
 | --- | --- | --- |
@@ -392,7 +442,7 @@ Each has a check on `laravel::Error` (`MatchmakingError`: `is_unknown_queue()`, 
 next. A request that expects JSON gets `{"message", "error", ..fields}`. Only `Config` is a
 failure that laravel logs and reports; the others are a client's `4xx`.
 
-## Tables (foundation, ✓)
+## Tables
 
 Every table has `organization_id` (`0` without the `organization` feature) first in its indexes.
 
@@ -409,13 +459,17 @@ Every table has `organization_id` (`0` without the `organization` feature) first
 
 | Race | Design | Test |
 | --- | --- | --- |
-| A player joins twice at once, on two app servers | The unique index on open rows; `insert_or_ignore` in player id order | ✓ `tests/tickets.rs` |
-| Two parties that share a player join at once | The same index; the fixed order means no deadlock, or MySQL's retries | ✓ |
-| A cancel races the matcher's claim | Both are conditional `UPDATE`s on `searching`: one wins; the claim must count every row, so it rolls back, or the cancel is `AlreadyMatched` | ✓ against the claim's statement (`tickets::claim`); step 2 against the matcher |
-| Two app servers match the same tickets | The queue's lease, and under it the counted claim, which rolls a second claim back | step 2 |
-| A hand-off on two servers at once | The matchup's own lease; the hand-off keyed by `matchup.id` | step 2 |
-| Two results of one player at once | Rating rows locked in player id order inside each result's transaction | step 3 |
-| A result delivered twice | The result key inserted first, unique | step 3 |
+| A player joins twice at once, on two app servers | The unique index on open rows; `insert_or_ignore` in player id order | `tests/tickets.rs` |
+| Two parties that share a player join at once | The same index; the fixed order means no deadlock, or MySQL's retries | `tests/tickets.rs` |
+| Many joins past one stale ticket | The join rolls back, expires the stale ticket holding no lock, and writes again | `tests/tickets.rs` |
+| A cancel races the matcher's claim | Both are conditional `UPDATE`s on `searching`: one wins; the claim must count every row, so it rolls back, or the cancel is `AlreadyMatched` | `src/models/ticket.rs`, `tests/matcher.rs`, `tests/distributed.rs` |
+| Two app servers match the same tickets | The queue's lease, and under it the counted claim, which rolls a second claim back | `src/models/matcher.rs`, `tests/matcher.rs`, `tests/distributed.rs` |
+| A hand-off on two servers at once | The matchup's own lease; the hand-off keyed by `matchup.id` | `src/models/matcher.rs` |
+| An assignment races its matchup's failure | Both conditional on `found`, and the assignment counts its tickets' rows | `src/models/matcher.rs` |
+| An event published by two servers | The outbox row's 60 s claim, then `published_at` | `tests/matcher.rs`, `tests/distributed.rs` |
+| Two results of one player at once | Rating rows written by an upsert that changes nothing, then locked in player id order inside each result's transaction | `tests/ratings.rs`, `tests/distributed.rs` |
+| A result delivered twice | The result key inserted first, unique | `tests/ratings.rs`, `tests/distributed.rs` |
+| Servers pruning at once | Each deletes ids it read with the age condition again, so each row goes once | `tests/prune.rs` |
 
 The tests run several application instances on one database, as app servers, on SQLite,
 PostgreSQL 16 and MySQL 8.4.

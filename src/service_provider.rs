@@ -182,7 +182,6 @@ impl ServiceProvider for MatchmakingServiceProvider {
         // developer's message, which names the calls to make, to the debug log.
         app.errors().render(render);
         crate::console::register(app);
-        crate::events::outbox::register(app);
         if self.broadcast {
             crate::events::broadcast::register(app);
         }

@@ -2,10 +2,11 @@
 //! signed-in player, and under `/api` for game clients with a token, with no session.
 
 mod common;
-mod delivery;
 
-use common::{Cluster, User, application, cluster_with, queues, user};
-use delivery::{Tokens, assigned, duel, matched, signing_in};
+use common::{
+    Cluster, Tokens, User, application, assigned, cluster_with, duel, matched, queues, signing_in,
+    user,
+};
 use laravel::db::{self, col, values};
 use laravel::http::{HeaderValue, Next, Request, Response, middleware};
 use laravel::testing::prelude::*;

@@ -1,5 +1,5 @@
 //! A queue's rating system, from the `skillratings` crate: Glicko-2 by default, Elo or Weng-Lin.
-//! The systems' settings and starting ratings; ratings (step 3) applies them to results.
+//! The systems' settings and starting ratings; `Ratings::record` applies them to results.
 
 use skillratings::elo::{EloConfig, EloRating};
 use skillratings::glicko2::{Glicko2Config, Glicko2Rating};

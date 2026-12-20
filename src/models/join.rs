@@ -327,7 +327,8 @@ async fn join(pending: PendingJoin) -> laravel::Result<Ticket> {
     let organization_id = current_organization("Matchmaking::queue(..).join(..)")?;
     let ratings = ratings(organization_id, &queue, &players).await?;
     let rating = ratings.values().sum::<f64>() / ratings.len() as f64;
-    let now = laravel::now().timestamp();
+    // To the microsecond, as every database keeps it, so the ticket answered is the one read back.
+    let now = Timestamp::from_microsecond(laravel::now().timestamp().as_microsecond())?;
     let ttl = i64::try_from(queue.ticket_ttl.as_secs())?;
     let (ticket_id, expires_at) = (
         laravel::str::ulid(),
@@ -345,8 +346,25 @@ async fn join(pending: PendingJoin) -> laravel::Result<Ticket> {
         now,
         expires_at,
     };
-    // Boxed: the transaction holds its body inline on the stack in debug builds.
-    db::transaction_with_attempts(ATTEMPTS, async |_| Box::pin(joining.write()).await).await?;
+    // A stale ticket in the way is expired outside the transaction, which holds no lock by then,
+    // and the join written again. An expired ticket never opens again, so this ends.
+    loop {
+        // Boxed: the transaction holds its body inline on the stack in debug builds.
+        let written =
+            db::transaction_with_attempts(ATTEMPTS, async |_| Box::pin(joining.write()).await)
+                .await;
+        let Some(Stale(stale)) = written
+            .as_ref()
+            .err()
+            .and_then(|error| error.downcast_ref())
+        else {
+            break written?;
+        };
+        db::transaction_with_attempts(ATTEMPTS, async |_| {
+            Box::pin(expire(organization_id, &queue.name, Some(*stale), now)).await
+        })
+        .await?;
+    }
     Ok(Ticket {
         id: ticket_id,
         organization_id,
@@ -407,13 +425,19 @@ struct Joining<'a> {
     expires_at: Timestamp,
 }
 
+/// The open ticket past its TTL that rolls a join back, for the join to expire and try again.
+#[derive(Debug, thiserror::Error)]
+#[error("ticket {0} is past its TTL: expire it, then join again")]
+struct Stale(Ulid);
+
 impl Joining<'_> {
     /// Writes a row per player, in player id order, so two joins that share players take the
     /// unique index's locks in one order. A player with an open ticket keeps their row from being
-    /// written: a ticket of theirs whose TTL ran out is expired and the row written after all;
-    /// any other is `AlreadyQueued`, which rolls the transaction back. The blocking row is read
-    /// for that player alone, and expired only when it's stale, so the locks stay on one player's
-    /// rows: MySQL deadlocks a range's locks and a lock's upgrade under many joins at once.
+    /// written: a ticket of theirs whose TTL ran out is `Stale`, and any other `AlreadyQueued`,
+    /// both rolling the transaction back. The blocking row is read for that player alone, so the
+    /// locks stay on one player's rows (MySQL deadlocks a range's locks under many joins at once),
+    /// and never written here: every join of a stale party's players held its row's shared lock
+    /// and deadlocked upgrading it, which PostgreSQL finds a second later each time.
     async fn write(self) -> laravel::Result<()> {
         let tickets = db::table("matchmaking_tickets");
         for player in self.players {
@@ -446,24 +470,15 @@ impl Joining<'_> {
                     .await?;
                 // Closed since the insert looked: write the row again.
                 let Some(open) = open else { continue };
-                let stale = open.status == TicketStatus::Searching && open.expires_at <= self.now;
-                if !stale
-                    || expire(
-                        self.organization_id,
-                        self.queue,
-                        Some(open.ticket_id),
-                        self.now,
-                    )
-                    .await?
-                        == 0
-                {
-                    return Err(Error::AlreadyQueued {
-                        queue: self.queue.to_owned(),
-                        player: open.player_id,
-                        ticket_id: open.ticket_id.to_string(),
-                    }
-                    .into());
+                if open.status == TicketStatus::Searching && open.expires_at <= self.now {
+                    return Err(Stale(open.ticket_id).into());
                 }
+                return Err(Error::AlreadyQueued {
+                    queue: self.queue.to_owned(),
+                    player: open.player_id,
+                    ticket_id: open.ticket_id.to_string(),
+                }
+                .into());
             }
         }
         Ok(())

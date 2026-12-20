@@ -2,12 +2,10 @@
 //! ticket is, and otherwise panic saying where the test asked and where the ticket is.
 
 mod common;
-mod delivery;
 
 use std::future::Future;
 
-use common::{Cluster, cluster, user};
-use delivery::{assigned, duel, matched};
+use common::{Cluster, assigned, cluster, duel, matched, user};
 use laravel_matchmaking::testing;
 use serde_json::json;
 

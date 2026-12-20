@@ -2,12 +2,10 @@
 //! what's young or open, and every rating, stays.
 
 mod common;
-mod delivery;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use common::{Cluster, application, cluster, cluster_with, queues};
-use delivery::{duel, matched};
+use common::{Cluster, application, cluster, cluster_with, duel, matched, queues};
 use laravel::db::{self, Values, values};
 use laravel::testing::prelude::*;
 use laravel::time::Timestamp;

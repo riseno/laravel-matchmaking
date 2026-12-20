@@ -1,4 +1,4 @@
-//! What the crate dispatches. The matcher (step 2) writes each event to the outbox in the
+//! What the crate dispatches. The matcher writes each event to the outbox in the
 //! transaction that made its change and dispatches it after the commit, at least once.
 
 pub(crate) mod broadcast;

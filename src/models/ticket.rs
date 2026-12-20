@@ -7,6 +7,7 @@ use laravel::time::Timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+use crate::events::broadcast::tickets_ended;
 use crate::integrations::organization::current_organization;
 use crate::{Error, Matchup};
 
@@ -327,7 +328,8 @@ pub(crate) async fn claim(
 
 /// Expires the `searching` tickets of `queue` (only `ticket`, if it names one) whose TTL ran out
 /// by `now`, in one statement: `no_match`, unless a failed hand-off of theirs said
-/// `hand_off_failed` already. How many rows it expired.
+/// `hand_off_failed` already. With `.broadcast()`, their players get them, after the commit inside
+/// a transaction. How many rows it expired.
 pub(crate) async fn expire(
     organization_id: i64,
     queue: &str,
@@ -341,8 +343,16 @@ pub(crate) async fn expire(
     if let Some(ticket) = ticket {
         stale &= TicketRow::ticket_id.eq(ticket);
     }
+    let tickets: Vec<Ulid> = TicketRow::query()
+        .filter(stale.clone())
+        .distinct()
+        .pluck(TicketRow::ticket_id)
+        .await?;
+    if tickets.is_empty() {
+        return Ok(0);
+    }
     let no_match = TicketReason::NoMatch;
-    TicketRow::query()
+    let expired = TicketRow::query()
         .filter(stale)
         .update_values(values! {
             status: TicketStatus::Expired,
@@ -350,7 +360,14 @@ pub(crate) async fn expire(
             queued: None::<bool>,
             ended_at: now,
         })
-        .await
+        .await?;
+    if expired > 0 {
+        // A thousand at a time: the broadcast reads their rows with one `IN (..)`.
+        for tickets in tickets.chunks(1_000) {
+            tickets_ended(organization_id, tickets).await;
+        }
+    }
+    Ok(expired)
 }
 
 #[cfg(test)]

@@ -15,6 +15,7 @@ use laravel::time::{SignedDuration, Timestamp};
 use serde_json::Value;
 
 use self::fill::{Candidate, Found};
+use crate::events::broadcast::tickets_ended;
 use crate::events::outbox::{self, Event};
 use crate::models::hand_off::DynHandOff;
 use crate::models::join::ATTEMPTS;
@@ -416,6 +417,7 @@ async fn fail(matchup: &Matchup, now: Timestamp) -> laravel::Result<bool> {
     let Some((expired, back)) = failed else {
         return Ok(false);
     };
+    tickets_ended(matchup.organization_id, &matchup.tickets).await;
     tracing::warn!(
         matchup = %matchup.id,
         queue = %matchup.queue,

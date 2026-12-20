@@ -1,7 +1,7 @@
 # Reference
 
-Everything public in `laravel-matchmaking`. Pass 1 is in progress: a row marked with a step is
-designed (in [the API sketch](api-sketch.md)) and built by that step.
+Everything public in `laravel-matchmaking`. Why each piece is the way it is: [the API
+sketch](api-sketch.md).
 
 ## Setup
 
@@ -26,10 +26,10 @@ Queue .teams(count, size) | .players(min, max) .rule(rule) .ticket_ttl(span) .ra
 
 | Provider setter | What it does |
 | --- | --- |
-| `.routes::<U: Matchable + Authenticatable>()` | The ticket route in the `web` group, for the signed-in `U` (step 4) |
-| `.tokens::<G: RequestGuard<User: Matchable>>()` | The same route under `/api`, behind `Authenticate::via::<G>()`, no session (step 4) |
-| `.middleware(m)` | Route middleware in front of both, such as a throttle (step 4) |
-| `.broadcast()` | `TicketUpdated` on each player's private channel (step 4) |
+| `.routes::<U: Matchable + Authenticatable>()` | The ticket route in the `web` group, for the `U` the session signs in |
+| `.tokens::<G: RequestGuard<User: Matchable>>()` | The same route under `/api` in the `api` group, behind `Authenticate::via::<G>()`: no session, no cookie |
+| `.middleware(m)` | Route middleware in front of both, such as a throttle |
+| `.broadcast()` | `TicketUpdated` on each player's private channel when their ticket is matched, assigned, sent back to searching or expired |
 
 ## Rules
 
@@ -44,8 +44,8 @@ Queue .teams(count, size) | .players(min, max) .rule(rule) .ticket_ttl(span) .ra
 
 | Variable | Default | What it sets |
 | --- | --- | --- |
-| `MATCHMAKING_PATH` | `/matchmaking` | Where the ticket route is (step 4) |
-| `MATCHMAKING_PRUNE_AFTER_DAYS` | `7` | How long `matchmaking:prune` keeps a ticket that ended and a matchup (step 4): 1 to 3,650 |
+| `MATCHMAKING_PATH` | `/matchmaking` | Where the ticket route is; the token route is under `/api` before it |
+| `MATCHMAKING_PRUNE_AFTER_DAYS` | `7` | How long `matchmaking:prune` keeps a ticket that ended, a matchup, a published event and a result key: 1 to 3,650 |
 
 ## Types and calls
 
@@ -62,26 +62,44 @@ Queue .teams(count, size) | .players(min, max) .rule(rule) .ticket_ttl(span) .ra
 | `Ticket { id, organization_id, queue, status, reason, players, rating, regions, properties, matchup_id, team, created_at, expires_at, ended_at }` | `Serialize`; `rating` is its players' mean; `team` is 1-based |
 | `TicketStatus` | `Searching`, `Matched`, `Assigned`, `Cancelled`, `Expired` |
 | `TicketReason`, `.message()` | Why it expired: `NoMatch` ("No match was found in time."), `HandOffFailed` ("No game server was free in time.") |
-| `Matchup` | Model of `matchmaking_matchups`: `id`, `organization_id`, `queue`, `status`, `region`, `teams`, `players`, `tickets`, `properties`, `connection`, `hand_off_attempts`, `hand_off_until`, `last_error`, `found_at`, `assigned_at`, timestamps |
+| `Matchup` | Model of `matchmaking_matchups`: `id`, `organization_id`, `queue`, `status`, `region`, `teams`, `players`, `tickets` (oldest first), `properties` (each applied `Equal`'s value and `Overlap`'s shared elements), `connection`, `hand_off_attempts` (every call), `hand_off_until`, `last_error`, `found_at`, `assigned_at`, timestamps |
 | `matchup.seat(player) -> Option<&Value>` | A player's own seat from the hand-off; never serialized |
-| `MatchupStatus` | `Found`, `Assigned`, `Failed` |
-| `Team { players, rating }` | A matchup's team and its total rating |
-| `HandOff` | `async fn hand_off(&self, &Matchup) -> laravel::Result<Assignment>`: where a matchup plays (step 2 calls it) |
-| `Assignment::new(connection)` `.seat(player, seat)` | What every player gets, and what one player alone gets |
-| `MatchFound { matchup }` | A matchup was found, after its commit, at least once (step 2 sends it) |
-| `MatchAssigned { matchup }` | Its hand-off placed it, at least once (step 2 sends it) |
-| `Ratings::of(&player, queue).await -> PlayerRating` | The player's rating, the system's start if none (step 3) |
-| `Ratings::record(queue, key)` `.team(players, place)` `.place(&player, place)` `.await -> Recorded { applied, ratings }` | A result, applied once per key (step 3) |
+| `MatchupStatus` | `Found` (final without a hand-off), `Assigned`, `Failed` (its hand-off ran out) |
+| `Team { players, rating }` | A matchup's team: its players, and their mean rating |
+| `HandOff` | `async fn hand_off(&self, &Matchup) -> laravel::Result<Assignment>`: where a matchup plays; called outside any transaction, one server at a time, until it answers or `hand_off_timeout` passes |
+| `Assignment::new(connection)` `.seat(player, seat)` | What every player gets, and what one player alone gets; a seat for a player not in the matchup is refused |
+| `MatchFound { matchup }` | A matchup was found, after its commit, at least once; a listener's error fails `matchmaking:match` and it's sent again a minute later |
+| `MatchAssigned { matchup }` | Its hand-off placed it, at least once; the seats aren't serialized, so a queued listener reads `Matchup::query().find(id)` |
+| `Ratings::of(&player, queue).await -> PlayerRating` | The player's rating, or the system's start, not saved (`id` 0, `games` 0) |
+| `Ratings::record(queue, key)` `.team(players, place)` `.place(&player, place)` `.await -> Recorded { applied, ratings }` | A result, applied once per key: `applied` is `false` for a key applied already, `ratings` are its players' now, in the order it named them; place 1 is first and equal places draw; `Invalid` for no players, a team of none, one team, a player twice, a place of 0, or a key empty, over 128 characters or with a control character |
 | `PlayerRating` | Model of `matchmaking_ratings`: `rating`, `deviation`, `volatility`, `games` |
-| `testing::run_matcher().await` | One run of every queue, now (step 2) |
-| `testing::assert_queued`, `assert_matched`, `assert_not_queued` `(&player, queue).await` | Where a player's latest ticket is (step 4) |
+| `Matchmaking::channels::<U>(channel)` | Authorises `private-matchmaking.{player}` for the signed-in `U` of that id alone, in the app's channels file |
+| `testing::run_matcher().await` | One run of every queue, now; panics with the run's error |
+| `testing::assert_queued`, `assert_matched`, `assert_not_queued` `(&player, queue).await` | The player's latest ticket `searching`, `matched` or `assigned`, or none open; a failure says where the ticket is |
+
+## The ticket route and the broadcast
+
+```text
+GET {MATCHMAKING_PATH}/tickets/{ticket}        .routes::<U>(), the web group
+GET /api{MATCHMAKING_PATH}/tickets/{ticket}    .tokens::<G>(), the api group
+200 {"data": {"id", "queue", "status", "reason", "players", "regions", "created_at", "expires_at",
+              "matchup": null | {"id", "region", "teams", "connection", "seat"}}}
+404 {"message": "We can't find that ticket.", "error": "unknown_ticket", "ticket_id": ".."}
+TicketUpdated on private-matchmaking.{player}: {"player", "ticket"}, the route's data without "seat"
+```
+
+The route answers a ticket only to a player on it; any other id, a ULID or not, is `404`. The
+`matchup` is shown while the ticket is `matched` or `assigned`; `connection` and `seat` are
+`null` until it's assigned, and `seat` is the signed-in player's own. A guest is laravel's `401`.
+The broadcast is queued and carries no seat; one that fails is logged at `warn`, and a player whose
+id a channel name can't hold gets none.
 
 ## Commands
 
 | Command | Schedule | What it does |
 | --- | --- | --- |
-| `matchmaking:match` | every second, on every server | Each queue under its own lease: expiry, hand-offs, matching (step 2) |
-| `matchmaking:prune` | daily | Deletes ended tickets, matchups, published outbox rows and result keys older than `MATCHMAKING_PRUNE_AFTER_DAYS` (step 4) |
+| `matchmaking:match` | every second, on every server | Each queue under its own 30 s lease: expiry, failed hand-offs, hand-offs left over, matching, the claims, then `MatchFound` and the hand-offs; then the events earlier runs left |
+| `matchmaking:prune` | daily, on every server | Deletes ticket rows that ended, matchups, published outbox rows and result keys older than `MATCHMAKING_PRUNE_AFTER_DAYS`, 1,000 a statement; ratings stay |
 
 ## Errors
 

@@ -3,27 +3,40 @@
 Matchmaking for [Laravel Rust](https://github.com/laravel/rust-framework): queues defined in code,
 players and parties that join them with one open ticket each on any number of app servers, a
 matcher that builds matchups by skill rating, region and the queue's rules, a hand-off that places
-each matchup where it plays, and Glicko-2, Elo or Weng-Lin ratings from match results.
-
-**Pass 1 is in progress.** Built: queues, tickets (join, cancel, status), errors and every table.
-Each section marks what a later step of the pass builds.
+each matchup where it plays, a route and a broadcast that tell the players, and Glicko-2, Elo or
+Weng-Lin ratings from match results.
 
 ## At a glance
 
 ```rust,no_run
 # use laravel::Application;
+# use laravel::auth::{Authenticatable, RememberToken};
 # use laravel::event::{Event, listener};
+# use laravel::hash::PasswordHash;
+# use laravel::model::model;
 # use laravel::time::ToSpan;
 # use laravel_matchmaking::prelude::*;
-# async fn example<User: Matchable>(alice: User, bob: User) -> laravel::Result<()> {
+# #[model]
+# #[derive(Authenticatable)]
+# pub struct User { pub id: u64, pub email: String, #[serde(skip)] pub password: PasswordHash, #[serde(skip)] pub remember_token: Option<RememberToken> }
+# impl Matchable for User {}
+# struct PeerToPeer;
+# impl HandOff for PeerToPeer {
+#     async fn hand_off(&self, _: &Matchup) -> laravel::Result<Assignment> { Ok(Assignment::new(serde_json::json!({}))) }
+# }
+# async fn example(alice: User, bob: User, carol: User, dave: User, match_id: String) -> laravel::Result<()> {
 # Application::configure().with_providers(|providers| {
 providers.add(                                                  // src/app.rs; then `laravel migrate`
-    MatchmakingServiceProvider::new().queue(
-        Queue::define("ranked-2v2")
-            .teams(2, 2)
-            .rule(Rating::within(100).widen_by(50).every(10.seconds()).up_to(400))
-            .rule(Equal::on("version")),
-    ),
+    MatchmakingServiceProvider::new()
+        .queue(
+            Queue::define("ranked-2v2")
+                .teams(2, 2)
+                .rule(Rating::within(100).widen_by(50).every(10.seconds()).up_to(400))
+                .rule(Equal::on("version"))
+                .hand_off(PeerToPeer),                          // impl HandOff: where a matchup plays
+        )
+        .routes::<User>()                                       // GET /matchmaking/tickets/{ticket}
+        .broadcast(),                                           // TicketUpdated to each player
 );
 # });
 let ticket = Matchmaking::queue("ranked-2v2")
@@ -32,24 +45,30 @@ let ticket = Matchmaking::queue("ranked-2v2")
     .property("version", "1.4.2")
     .await?;                                                    // Err(already_queued) if one is in
 ticket.cancel().await?;                                         // Err(already_matched) once matched
+Ratings::record("ranked-2v2", match_id)                         // a result, applied once per key
+    .team([&alice, &bob], 1)
+    .team([&carol, &dave], 2)
+    .await?;
 # Ok(()) }
 
-#[listener]                                                     // the matcher, every second (step 2)
-async fn found(event: Event<MatchFound>) -> laravel::Result<()> { /* event.matchup.teams */ Ok(()) }
+#[listener]                                                     // the matcher runs every second
+async fn assigned(event: Event<MatchAssigned>) -> laravel::Result<()> { /* matchup.connection */ Ok(()) }
 ```
 
-Every type, error, setting and table is in the [reference](docs/api.md); the design of the whole
-pass is in [the API sketch](docs/api-sketch.md).
+Every type, error, setting and table is in the [reference](docs/api.md); the design and why is
+in [the API sketch](docs/api-sketch.md).
 
 ## Contents
 
 - [Install](#install)
 - [Define a queue](#define-a-queue)
 - [Join a queue](#join-a-queue)
-- [Follow a ticket](#follow-a-ticket)
+- [Find matchups](#find-matchups)
 - [Hand a matchup off](#hand-a-matchup-off)
-- [Ratings](#ratings)
+- [Follow a ticket](#follow-a-ticket)
+- [Record a result](#record-a-result)
 - [When a call is refused](#when-a-call-is-refused)
+- [Keep the tables small](#keep-the-tables-small)
 - [Test your app](#test-your-app)
 - [Many app servers at once](#many-app-servers-at-once)
 - [Testing the crate](#testing-the-crate)
@@ -74,7 +93,9 @@ Application::configure().with_providers(|providers| {
 
 Run `laravel migrate` for its tables. A player is any model that implements `Matchable`, with no
 methods: its key is the player's id. Every app server must share `APP_KEY`, as a Laravel app's
-servers do: the players' seats are stored encrypted with it.
+servers do: the players' seats are stored encrypted with it. The provider schedules
+`matchmaking:match` every second and `matchmaking:prune` daily, on every server, so the app's
+cron runs `laravel schedule:run` each minute.
 
 ## Define a queue
 
@@ -96,7 +117,7 @@ let brawl = Queue::define("brawl").players(4, 8).rule(Overlap::on("maps").option
   property, an `Overlap` of lists; `optional_after` drops a rule for a ticket that waited that
   long. A rule's property is required on every ticket. Regions need no rule.
 - **The ticket TTL**: 5 minutes unless it's set. **The ratings**: Glicko-2 unless it's `Elo` or
-  `WengLin`. **The hand-off**: none unless it's set.
+  `WengLin`. **The hand-off**: none unless it's set, with a `hand_off_timeout` of 30 s.
 
 Boot refuses a queue that can't work, with an error that names it and what to fix:
 `Queue::define("q") has .players(4, 2): give 2 ≤ min ≤ max ≤ 100, such as .players(4, 8)`.
@@ -116,7 +137,8 @@ let ticket = Matchmaking::queue("ranked-2v2")
 ```
 
 - **One open ticket per player per queue**, on any number of app servers: a player who has one is
-  `AlreadyQueued`, naming it, and nothing is written. A ticket whose TTL ran out doesn't block.
+  `AlreadyQueued`, naming it, and nothing is written. A ticket whose TTL ran out doesn't block:
+  the join expires it and writes the new one.
 - **A party** is one ticket, matched together, on one team. Its rating is its players' mean, each
   read from their rating in the queue (the system's start for a player with none).
 - **Regions** are the ticket's, in order: its matchup's tickets share one. A ticket with none takes
@@ -124,31 +146,38 @@ let ticket = Matchmaking::queue("ranked-2v2")
 - A party of no players, a player twice, more than a team, a bad region or a rule's property
   missing is `Invalid`, with a plain reason for the player and what to fix for the developer.
 
-## Follow a ticket
+## Find matchups
 
 ```rust,no_run
-# use laravel_matchmaking::prelude::*;
-# async fn example(user: impl Matchable, ticket: Ticket) -> laravel::Result<()> {
-let ticket = Ticket::find(ticket.id).await?;                    // Option<Ticket>
-let latest = Matchmaking::queue("duel").ticket_of(&user).await?;    // the player's latest
-match ticket.as_ref().map(|ticket| ticket.status) {
-    Some(TicketStatus::Searching) => { /* still waiting */ }
-    Some(TicketStatus::Expired) => { /* ticket.reason: "No match was found in time." */ }
-    _ => {}
+use laravel::event::{Event, listener};
+use laravel_matchmaking::MatchFound;
+
+#[listener]
+pub async fn found(event: Event<MatchFound>) -> laravel::Result<()> {
+    let matchup = &event.matchup;                               // at least once: key by matchup.id
+    for team in matchup.teams.iter() { /* team.players, team.rating: its mean */ }
+    Ok(())
 }
-# Ok(()) }
 ```
 
-| Status | What it means |
-| --- | --- |
-| `searching` | Waiting for a matchup |
-| `matched` | In a matchup, `matchup_id` and `team` set; final in a queue without a hand-off |
-| `assigned` | Its matchup's hand-off placed it (step 2) |
-| `cancelled` | `ticket.cancel()`: only a `searching` ticket; once matched it's `AlreadyMatched` |
-| `expired` | Its TTL passed: `reason` is `no_match`, or `hand_off_failed` when no server was free |
+`matchmaking:match` runs each queue once a second, on whichever server takes its lease first:
 
-A cancel of a ticket that ended already answers it as it is, so a retry is `Ok`. The players'
-route, `GET /matchmaking/tickets/{ticket}`, and broadcasting are step 4.
+- **Expiry**: tickets past their TTL end `expired` with `no_match`.
+- **Matching**: up to 1,000 searching rows a run, the longest-waiting first. Each matchup is built
+  around its anchor, the longest-waiting ticket left: the `Rating` window is the anchor's (the
+  spread of the matchup's ticket ratings stays inside it), every ticket keeps every rule that
+  still applies, and the region is the first of the anchor's regions that every ticket with
+  regions has. A fill that stalls takes its last ticket out once and goes on.
+- **Teams**: largest party first, then highest rating, each to the team with the lowest total
+  that has room; `team.rating` is the team's mean. A free-for-all is a team per ticket, `max`
+  players, or `min` or more once no one else fits.
+- **`MatchFound`** goes out after the commit, at least once. A listener's error fails the run, so
+  `schedule:run` reports it, and the event goes out again a minute later.
+- `matchup.properties` has each `Equal`'s value and each `Overlap`'s shared elements, in the
+  anchor's order, for the rules that applied.
+
+In a queue without a hand-off, `matched` is final: the listener decides what happens next, and the
+players may queue again at once.
 
 ## Hand a matchup off
 
@@ -172,14 +201,109 @@ impl HandOff for PeerToPeer {
 let duel = Queue::define("duel").teams(2, 1).hand_off(PeerToPeer);
 ```
 
-The matcher (step 2) calls the hand-off with each matchup it finds, outside any transaction: the
-connection goes to every player, each seat to its player alone (`matchup.seat(player)`), and
-`MatchAssigned` fires. An error is retried until the queue's `hand_off_timeout` (30 s), then the
-tickets go back to searching at the front; a ticket still failing when its TTL runs out expires
-with `hand_off_failed`. It may be called more than once for a matchup, so key what it does by
-`matchup.id`. The `game-server` feature's hand-off, on laravel-game-server, is a later step.
+The matcher calls the hand-off with each matchup it finds, outside any transaction and under the
+matchup's own lease, so one server calls it at a time. Its connection goes to every player, each
+seat to its player alone (`matchup.seat(player)`), and `MatchAssigned` fires. A seat for a player
+who isn't in the matchup is refused. An error is routine (no server was free): it's kept in
+`last_error`, logged at `debug`, and retried each run until the queue's `hand_off_timeout`, when
+the matchup fails and its tickets go back to searching at the front, keeping their wait and their
+TTL. A ticket still failing when its TTL runs out expires with `hand_off_failed`, "No game server
+was free in time." `hand_off_attempts` counts every call, and a call may come twice for one
+matchup, so key what it does by `matchup.id`.
 
-## Ratings
+## Follow a ticket
+
+```rust,no_run
+# use laravel_matchmaking::prelude::*;
+# async fn example(user: impl Matchable, ticket: Ticket) -> laravel::Result<()> {
+let ticket = Ticket::find(ticket.id).await?;                    // Option<Ticket>, read again
+let latest = Matchmaking::queue("duel").ticket_of(&user).await?;    // the player's latest
+match ticket.as_ref().map(|ticket| ticket.status) {
+    Some(TicketStatus::Searching) => { /* still waiting */ }
+    Some(TicketStatus::Expired) => { /* ticket.reason: "No match was found in time." */ }
+    _ => {}
+}
+# Ok(()) }
+```
+
+| Status | What it means |
+| --- | --- |
+| `searching` | Waiting for a matchup; `reason` is `hand_off_failed` if a matchup of it failed |
+| `matched` | In a matchup, `matchup_id` and `team` set; final in a queue without a hand-off |
+| `assigned` | Its matchup's hand-off placed it: `ticket.matchup()` says where to play |
+| `cancelled` | `ticket.cancel()`: only a `searching` ticket; once matched it's `AlreadyMatched` |
+| `expired` | Its TTL passed: `reason` is `no_match`, or `hand_off_failed` when no server was free |
+
+A cancel of a ticket that ended already answers it as it is, so a retry is `Ok`.
+
+**Players poll the route.** `.routes::<User>()` serves it in the `web` group for the session's
+player; `.tokens::<G>()` serves it again under `/api` for game clients that sign in with a bearer
+token through the app's guard `G`, with no session and no cookie.
+
+```rust,no_run
+# use laravel::auth::{Authenticatable, RememberToken, RequestGuard};
+# use laravel::hash::PasswordHash;
+# use laravel::model::model;
+# use laravel_matchmaking::prelude::*;
+# #[model]
+# #[derive(Authenticatable)]
+# pub struct User { pub id: u64, pub email: String, #[serde(skip)] pub password: PasswordHash, #[serde(skip)] pub remember_token: Option<RememberToken> }
+# impl Matchable for User {}
+# pub struct GameTokens;
+# impl RequestGuard for GameTokens {
+#     type User = User;
+#     async fn user(&self, _: &mut laravel::http::Request) -> laravel::Result<Option<User>> { Ok(None) }
+# }
+use laravel::http::middleware::Throttle;
+
+let provider = MatchmakingServiceProvider::new()
+    .queue(Queue::define("duel").teams(2, 1))
+    .routes::<User>()                                           // GET /matchmaking/tickets/{ticket}
+    .tokens::<GameTokens>()                                     // GET /api/matchmaking/tickets/{ticket}
+    .middleware(Throttle::per_minute(120));                     // in front of both
+```
+
+```text
+200 {"data": {"id": "01k7..", "queue": "duel", "status": "assigned", "reason": null, "players": ["7"],
+              "regions": ["eu"], "created_at": "..", "expires_at": "..",
+              "matchup": {"id": "01k7..", "region": "eu", "teams": [{"players": ["7"], "rating": 1500.0}, ..],
+                          "connection": {"address": "203.0.113.7"}, "seat": {"token": ".."}}}}
+404 {"message": "We can't find that ticket.", "error": "unknown_ticket", "ticket_id": ".."}
+```
+
+It answers a ticket only to a player on it, with that player's own seat alone; any other id is
+`404`, so ids can't be probed. `matchup` is `null` until the ticket is matched, and `connection`
+and `seat` are `null` until it's assigned. A guest gets laravel's own `401`.
+
+**Or listen.** With `.broadcast()`, each player gets `TicketUpdated` on
+`private-matchmaking.{player}` when their ticket is matched, assigned, sent back to searching or
+expired: `{"player": "7", "ticket": ..}`, the route's body without the seat, which the player
+then reads from the route. Authorise the channel in the app's channels file, for that player
+alone:
+
+```rust,no_run
+# use laravel::auth::{Authenticatable, RememberToken};
+# use laravel::hash::PasswordHash;
+# use laravel::model::model;
+# use laravel_matchmaking::prelude::*;
+# #[model]
+# #[derive(Authenticatable)]
+# pub struct User { pub id: u64, pub email: String, #[serde(skip)] pub password: PasswordHash, #[serde(skip)] pub remember_token: Option<RememberToken> }
+# impl Matchable for User {}
+// src/routes/channels.rs
+use laravel::broadcast::Channels;
+
+pub fn routes(channel: &mut Channels) {
+    Matchmaking::channels::<User>(channel);
+}
+```
+
+Broadcasts go through the queue and carry no seat, so no credential is at rest in a job or in a
+log. A broadcast that fails is logged at `warn` and never fails the matcher; a player whose id a
+channel name can't hold (outside `A-Z a-z 0-9 _ - = @ , ;`, or with a `.`) polls. Polling is the
+baseline: a Pusher-protocol server is needed in production.
+
+## Record a result
 
 ```rust,no_run
 # use laravel_matchmaking::prelude::*;
@@ -187,14 +311,24 @@ with `hand_off_failed`. It may be called more than once for a matchup, so key wh
 let rating = Ratings::of(&alice, "ranked-2v2").await?;          // 1,500 until a result
 let recorded = Ratings::record("ranked-2v2", "match-01k7")      // the result's key: it applies once
     .team([&alice, &bob], 1)
-    .team([&carol, &dave], 2)
+    .team([&carol, &dave], 2)                                   // .place(&player, n) for a team of one
     .await?;
+assert_eq!(recorded.ratings[0].player_id, rating.player_id);    // in the order the result named them
 # Ok(()) }
 ```
 
-Step 3. One rating per player and queue, updated with [skillratings](https://docs.rs/skillratings):
-Glicko-2 (1,500), Elo (1,000) or Weng-Lin (25). A result's key applies it once, so an
-at-least-once event can feed it; two results of one player at once are both applied.
+One rating per player and queue, updated with [skillratings](https://docs.rs/skillratings):
+Glicko-2 (1,500), Elo (1,000) or Weng-Lin (25). A lower place wins and an equal place draws.
+Weng-Lin rates every team at once; Glicko-2 and Elo rate each player against every other team as
+one opponent, as one rating period for Glicko-2 and the sum of the changes for Elo.
+
+- **A result applies once**: a repeat of its key is `applied: false` with the ratings as they
+  are, so an at-least-once event can feed it. MySQL compares keys without case, so use the game's
+  match id, not names that differ only in case.
+- **Two results of one player at once are both applied**: each locks its players' rating rows in
+  player id order.
+- No players, a team of none, one team, a player twice, a place of 0, or a key that's empty, over
+  128 characters or has a control character is `Invalid`, and nothing is written.
 
 ## When a call is refused
 
@@ -218,6 +352,13 @@ Each refusal is an `Error` with a check on `laravel::Error` (`is_already_queued(
 `message()` for the player, and a `code()`. A request that expects JSON gets that body; it's a
 client's `4xx`, never reported. Only `Config`, a setup the app must fix, is a `500`.
 
+## Keep the tables small
+
+`matchmaking:prune` runs daily on every server and deletes, in every organization, ticket rows
+that ended, matchups, published events and result keys older than `MATCHMAKING_PRUNE_AFTER_DAYS`
+(7), 1,000 a statement. Ratings stay. A result key pruned lets that result apply again, so keep
+results from arriving later than that.
+
 ## Test your app
 
 ```rust,no_run
@@ -226,19 +367,26 @@ use laravel_matchmaking::testing;
 
 # async fn example<User: Matchable>(alice: User, bob: User) -> laravel::Result<()> {
 Matchmaking::queue("duel").join(&alice).await?;
+testing::assert_queued(&alice, "duel").await;
 Matchmaking::queue("duel").join(&bob).await?;
-testing::run_matcher().await;                                   // one run of every queue (step 2)
-testing::assert_matched(&alice, "duel").await;                  // (step 4)
+testing::run_matcher().await;                                   // one run of every queue, now
+testing::assert_matched(&alice, "duel").await;                  // matched or assigned
 # Ok(()) }
 ```
+
+A failed assertion says where the ticket is: `player "1" isn't searching in queue "duel": their
+latest ticket, 01.., is matched, in matchup 01.. on team 1`. Move the test's clock to see a rating
+window widen or a TTL run out.
 
 ## Many app servers at once
 
 Every write is one conditional statement, or rows a unique index admits once, in a transaction:
 one open ticket per player is a unique index on the open rows, and a ticket's status moves only
-by an `UPDATE` of all its rows from the status it had, so a cancel racing the matcher's claim
-ends one way or the other, never half. Nothing uses a cache lock, which deadlocks on MySQL's
-database store. The tests race several apps as servers on SQLite, PostgreSQL 16 and MySQL 8.4.
+by an `UPDATE` of all its rows from the status it had, counted, so a cancel racing the matcher's
+claim ends one way or the other, never half, and no ticket is ever in two matchups. Each queue's
+lease only saves the servers work. Events go through an outbox, written with the change. Nothing
+uses a cache lock, which deadlocks on MySQL's database store. The tests race several apps as
+servers on SQLite, PostgreSQL 16 and MySQL 8.4.
 
 ## Testing the crate
 

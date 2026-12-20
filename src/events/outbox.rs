@@ -6,7 +6,6 @@
 
 use std::fmt;
 
-use laravel::container::Registrar;
 use laravel::db::{self, Condition, values};
 use laravel::model::model;
 use laravel::str::Ulid;
@@ -58,10 +57,6 @@ pub(crate) struct OutboxRow {
     pub last_error: Option<String>,
     pub created_at: Timestamp,
 }
-
-/// Nothing to register: each run of `matchmaking:match` publishes what's due. Step 5 drops this
-/// and the provider's call.
-pub(crate) fn register(_app: &mut Registrar) {}
 
 /// Writes `event` of `matchup_id` to the outbox, once: call it inside the transaction that made
 /// the change, and [`publish`] it after the commit.

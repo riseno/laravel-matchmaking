@@ -1,5 +1,5 @@
 //! The rules a matchup keeps: a rating window that widens, equal properties, overlapping lists.
-//! The builders and their checks; the matcher (step 2) applies them.
+//! The builders and their checks; the matcher applies them.
 
 use std::time::Duration;
 

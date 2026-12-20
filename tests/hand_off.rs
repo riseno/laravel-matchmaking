@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use common::{Cluster, application, cluster_of, cluster_with, queues, user};
+use common::{Busy, Cluster, Seats, application, cluster_of, cluster_with, queues, user};
 use laravel::db::{self, col};
 use laravel::event::Event;
 use laravel::testing::prelude::*;
@@ -17,28 +17,6 @@ use laravel::time::{Timestamp, ToSpan};
 use laravel_matchmaking::prelude::*;
 use laravel_matchmaking::testing;
 use serde_json::json;
-
-/// Every player plays at one address, each with a token of their own.
-struct Seats;
-
-impl HandOff for Seats {
-    async fn hand_off(&self, matchup: &Matchup) -> laravel::Result<Assignment> {
-        let mut assignment = Assignment::new(json!({ "address": "203.0.113.7" }));
-        for player in matchup.players.iter() {
-            assignment = assignment.seat(player, json!({ "token": format!("secret-{player}") }));
-        }
-        Ok(assignment)
-    }
-}
-
-/// No server is ever free.
-struct Busy;
-
-impl HandOff for Busy {
-    async fn hand_off(&self, _: &Matchup) -> laravel::Result<Assignment> {
-        Err(laravel::Error::msg("no server is ready in eu"))
-    }
-}
 
 /// No server is free the first time it's asked; then [`Seats`].
 struct BusyOnce(AtomicUsize);
