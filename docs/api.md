@@ -66,17 +66,17 @@ laravel_matchmaking::migrations() -> Migrations              // feature organiza
 | `Ticket::find(id).await -> Option<Ticket>` | A ticket, by its ULID, whoever asks: check `ticket.players` before showing it |
 | `ticket.cancel().await -> Ticket` | `searching` to `cancelled`; an ended ticket as it is; `AlreadyMatched` once matched; whoever asks |
 | `ticket.matchup().await -> Option<Matchup>` | Its matchup, once matched |
-| `Ticket { id, organization_id, queue, status, reason, players, rating, regions, properties, matchup_id, team, created_at, expires_at, ended_at }` | `Serialize`; `rating` is its players' mean; `team` is 1-based |
+| `Ticket { id, organization_id, queue, status, reason, players, rating, regions, properties, matchup_id, team, created_at, expires_at, ended_at }` | `Serialize`; `players` and `regions` are `Vec<String>`, `properties` a JSON object; `rating` is its players' mean; `team` is 1-based |
 | `TicketStatus` | `Searching`, `Matched`, `Assigned`, `Cancelled`, `Expired` |
-| `TicketReason`, `.message()` | Why it expired: `NoMatch` ("No match was found in time."), `HandOffFailed` ("No game server was free in time.") |
-| `Matchup` | Model of `matchmaking_matchups`: `id`, `organization_id`, `queue`, `status`, `region`, `teams`, `players`, `tickets` (oldest first), `properties` (each applied `Equal`'s value and `Overlap`'s shared elements), `connection`, `hand_off_attempts` (every call), `hand_off_until`, `last_error`, `found_at`, `assigned_at`, timestamps |
+| `TicketReason`, `.message()` | Why it was sent back to searching or expired, kept once it's matched again: `NoMatch` ("No match was found in time."), `HandOffFailed` ("No game server was free in time.") |
+| `Matchup` | Model of `matchmaking_matchups` (below) |
 | `matchup.seat(player) -> Option<&Value>` | A player's own seat from the hand-off; never serialized |
-| `MatchupStatus` | `Found` (final without a hand-off), `Assigned`, `Failed` (its hand-off ran out, or its laravel-game-server match was abandoned) |
+| `MatchupStatus` | `Found` (final without a hand-off), `Assigned` (go and play), `Completed` (with `game-server`, its match's result came: played, its seats gone), `Failed` (its hand-off ran out, or its laravel-game-server match was abandoned) |
 | `Team { players, rating }` | A matchup's team: its players, and their mean rating |
 | `HandOff` | `async fn hand_off(&self, &Matchup) -> laravel::Result<Assignment>`: where a matchup plays; called outside any transaction, one server at a time, until it answers or `hand_off_timeout` passes |
 | `Assignment::new(connection)` `.seat(player, seat)` | What every player gets, and what one player alone gets; a seat for a player not in the matchup is refused |
 | `MatchFound { matchup }` | A matchup was found, after its commit, at least once; a listener's error fails `matchmaking:match` and it's sent again a minute later |
-| `MatchAssigned { matchup }` | Its hand-off placed it, at least once; the seats aren't serialized, so a queued listener reads `Matchup::query().find(id)` |
+| `MatchAssigned { matchup }` | Its hand-off placed it, at least once; the seats aren't serialized, so a queued listener reads the matchup again: `Matchup::query().find(id)`, or with the `organization` feature `Matchup::scoped().find(id)` (`use laravel_organization::prelude::*`), as the guard refuses an unscoped query |
 | `Ratings::of(&player, queue).await -> PlayerRating` | The player's rating, or the system's start, not saved (`id` 0, `games` 0) |
 | `Ratings::record(queue, key)` `.team(players, place)` `.place(&player, place)` `.await -> Recorded { applied, ratings }` | A result, applied once per key: `applied` is `false` for a key applied already, `ratings` are its players' now, in the order it named them; place 1 is first and equal places draw; `Invalid` for no players, a team of none, one team, a player twice, more than 100 players, a place of 0, or a key empty, over 128 characters or with a control character |
 | `PlayerRating` | Model of `matchmaking_ratings`: `rating`, `deviation`, `volatility`, `games` |
@@ -84,7 +84,31 @@ laravel_matchmaking::migrations() -> Migrations              // feature organiza
 | `GameServerHandOff` | A `HandOff` that allocates on laravel-game-server: in the matchup's region, else `.region(r)`'s (a matchup with neither fails its call); `.fleet(f)` and `.label(k, v)` narrow the servers; teams `1`, `2`, ..; `matchup.properties` as the session; `matchup.id` as the allocation key, and a match allocated with it on other teams or with another session is refused. Its connection is the `Allocation` without the join tokens, each player's seat their `Seat` |
 | `laravel_matchmaking::migrations()` | The crate's migrations, for `DatabasePerOrganization::new().migrations(..)` |
 | `testing::run_matcher().await` | One run of every queue, now; panics with the run's error |
-| `testing::assert_queued`, `assert_matched`, `assert_not_queued` `(&player, queue).await` | The player's latest ticket `searching`, `matched` or `assigned`, or none open; a failure says where the ticket is |
+| `testing::assert_queued`, `assert_matched`, `assert_not_queued` `(&player, queue)` `.in_organization(&organization)` `.await` | The player's latest ticket `searching`, `matched` or `assigned`, or none open, in the current organization or (feature `organization`) the one named; a failure says where the test asked and where the ticket is |
+
+`Matchup`'s fields (a `Json<T>` derefs to its `T`, so `matchup.players.iter()` and
+`matchup.players[0]` work; compare its `Vec` with `*matchup.players == ["1", "2"]` or
+`matchup.players.0`):
+
+| Field | Type | What it is |
+| --- | --- | --- |
+| `id` | `Ulid` | The matchup, and its event's id |
+| `organization_id` | `i64` | `0` without the `organization` feature |
+| `queue` | `String` | |
+| `status` | `MatchupStatus` | |
+| `region` | `Option<String>` | The first region its tickets share; `None` when none named one |
+| `teams` | `Json<Vec<Team>>` | Balanced by rating |
+| `players` | `Json<Vec<String>>` | Every player's id, by team |
+| `tickets` | `Json<Vec<Ulid>>` | Its tickets, oldest first |
+| `properties` | `serde_json::Value` | Each applied `Equal`'s value and `Overlap`'s shared elements |
+| `connection` | `Option<serde_json::Value>` | What its hand-off gave every player |
+| `hand_off_attempts` | `u32` | Every call |
+| `hand_off_until` | `Option<Timestamp>` | When its hand-off gives up |
+| `last_error` | `Option<String>` | The hand-off's last error |
+| `found_at`, `created_at`, `updated_at` | `Timestamp` | |
+| `assigned_at`, `completed_at` | `Option<Timestamp>` | `completed_at` with `game-server`, when its match's result came |
+
+Each player's seat is `matchup.seat(player)`, never a field.
 
 ## The ticket route and the broadcast
 
@@ -92,7 +116,8 @@ laravel_matchmaking::migrations() -> Migrations              // feature organiza
 GET {MATCHMAKING_PATH}/tickets/{ticket}        .routes::<U>(), the web group
 GET /api{MATCHMAKING_PATH}/tickets/{ticket}    .tokens::<G>(), the api group
 200 {"data": {"id", "queue", "status", "reason", "players", "regions", "created_at", "expires_at",
-              "matchup": null | {"id", "region", "teams": [{"players"}, ..], "connection", "seat"}}}
+              "matchup": null | {"id", "status", "region", "teams": [{"players"}, ..], "connection",
+                                 "completed_at", "seat"}}}
 Cache-Control: no-store
 404 {"message": "We can't find that ticket.", "error": "unknown_ticket", "ticket_id": ".."}
 TicketUpdated on private-matchmaking.{player}: {"player", "ticket"}, the route's data without "seat"
@@ -100,8 +125,10 @@ TicketUpdated on private-matchmaking.{player}: {"player", "ticket"}, the route's
 ```
 
 The route answers a ticket only to a player on it; any other id, a ULID or not, is `404`. The
-`matchup` is shown while the ticket is `matched` or `assigned`; `connection` and `seat` are
-`null` until it's assigned, and `seat` is the signed-in player's own. The teams are their players
+`matchup` is shown while the ticket is `matched` or `assigned`, with the matchup's `status`:
+`found`, `assigned` (go and play) or `completed` (played, with `completed_at`). `connection` and
+`seat` are `null` until it's assigned, and `seat` is the signed-in player's own, until the match
+was played. The teams are their players
 alone, without their ratings. A guest is laravel's `401`.
 The broadcast is queued and carries no seat; one that fails is logged at `warn`, and a player whose
 id a channel name can't hold gets none.
@@ -110,11 +137,13 @@ id a channel name can't hold gets none.
 
 | Event | What the listener does |
 | --- | --- |
-| `MatchCompleted` | Records the result in the matchup's queue's ratings, keyed by the match's id, so once; a team's place is its best player's. A queue that's gone is skipped with a `warn` |
-| `MatchAbandoned` | Fails the `assigned` matchup; each ticket goes back to `searching` at the front with `hand_off_failed` while its TTL lasts and its players have no other open ticket, and otherwise expires with `hand_off_failed`. Conditional, so a second delivery finishes the first |
+| `MatchCompleted` | Marks the `assigned` matchup `completed`, with `completed_at` and its seats dropped, and records the result in its queue's ratings, keyed by the match's id, so once; a team's place is its best player's. A queue that's gone is skipped with a `warn` |
+| `MatchAbandoned` | Leaves a `completed` matchup alone; fails the `assigned` matchup; each ticket goes back to `searching` at the front with `hand_off_failed` while its TTL lasts and its players have no other open ticket, and otherwise expires with `hand_off_failed`. Conditional, so a second delivery finishes the first |
 
 Each acts only on a match a `GameServerHandOff` placed: its allocation key is a matchup of the
-organization dispatched as, whose connection is that match.
+organization dispatched as, whose connection is that match. The app's own listeners on these
+events run as that organization too, on its database with `DatabasePerOrganization`: read central
+tables, such as the users, with laravel-organization's `central(|| User::find(id))`.
 
 ## Organizations
 
@@ -129,8 +158,10 @@ organization's own database, and only the organizations `matchmaking_organizatio
 and tickets sent back to searching list theirs after their commit, and a run that leaves one
 nothing to do takes it off. A ticket whose server died between its commit and that write waits
 unmatched until its TTL. One organization's failure doesn't stop the others' runs or prunes.
-laravel-game-server 0.1.0 refuses its match servers' registration under `DatabasePerOrganization`
-(README "Organizations").
+Don't use `DatabasePerOrganization` with laravel-game-server 0.1.0: it refuses its match servers'
+registration there (README "Organizations"). `DatabasePerOrganization::new()` takes
+`.migrations(laravel_matchmaking::migrations())` beside your own `.migrations(..)`: each call adds
+a set.
 
 ## Commands
 
@@ -138,6 +169,14 @@ laravel-game-server 0.1.0 refuses its match servers' registration under `Databas
 | --- | --- | --- |
 | `matchmaking:match` | every second, on every server | Each organization's queues, each under its own 30 s lease: expiry, failed hand-offs, hand-offs left over, matching, the claims, then `MatchFound` and the hand-offs; then the events earlier runs left. A queue's error or a listener's fails the run once every queue ran |
 | `matchmaking:prune` | daily, on every server | Deletes ticket rows that ended, matchups, published outbox rows and result keys older than `MATCHMAKING_PRUNE_AFTER_DAYS`, 1,000 a statement; ratings stay |
+
+Each prints one line, at `info`, which the console writes to stderr, so a test reads it with
+`assert_error_output_contains`:
+
+```text
+matchmaking:match  Matchups found: 1; assigned: 1; failed their hand-off: 0. Players' tickets expired: 0. Queues run: 1; held by another server: 0.
+matchmaking:prune  Pruned 5 ticket rows, 1 matchup, 2 published events and 2 result keys older than 7 days.
+```
 
 ## Errors
 

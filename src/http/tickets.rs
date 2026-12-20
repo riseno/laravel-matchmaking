@@ -1,9 +1,11 @@
 //! `GET {MATCHMAKING_PATH}/tickets/{ticket}`, the signed-in player's ticket, in the `web` group
 //! for `U`, and under `/api` behind `Authenticate::via::<G>()` with no session for `G`.
 
-use laravel::auth::{Authenticatable, Authenticate, Authenticated, RequestGuard};
+use std::marker::PhantomData;
+
+use laravel::auth::{Authenticatable, Authenticate, RequestGuard};
 use laravel::container::Registrar;
-use laravel::http::{IntoResponse, Json, MiddlewareGroup, Response};
+use laravel::http::{IntoResponse, Json, Middleware, MiddlewareGroup, Next, Request, Response};
 use laravel::routing::Params;
 use serde_json::{Value, json};
 
@@ -18,7 +20,7 @@ pub(crate) fn register<U: Matchable + Authenticatable>(
     let (uri, middleware) = (uri(app), middleware.clone());
     app.routing().web(move |route| {
         route.middleware(middleware).group(|route| {
-            route.get(&uri, show::<U>);
+            route.get(&uri, show).middleware(SignedIn::<U>(PhantomData));
         });
     });
 }
@@ -32,7 +34,9 @@ pub(crate) fn register_tokens<G: RequestGuard<User: Matchable>>(
     app.routing().api(move |route| {
         route.middleware(Authenticate::via::<G>()).group(|route| {
             route.middleware(middleware).group(|route| {
-                route.get(&uri, show::<G::User>);
+                route
+                    .get(&uri, show)
+                    .middleware(SignedIn::<G::User>(PhantomData));
             });
         });
     });
@@ -44,33 +48,51 @@ fn uri(app: &Registrar) -> String {
     format!("{path}/tickets/{{ticket}}")
 }
 
+/// The signed-in `U`'s player id, for [`show`], which isn't generic so that `route:list` can name
+/// it (Laravel Rust 0.4 shortens a generic handler's name to its type argument's). A guest gets
+/// what laravel's own `Authenticate` gives one: the login redirect, or a `401`.
+struct SignedIn<U>(PhantomData<fn() -> U>);
+
+/// The player [`SignedIn`] found.
+#[derive(Clone)]
+struct Player(String);
+
+impl<U: Matchable + Authenticatable> Middleware for SignedIn<U> {
+    async fn handle(&self, mut request: Request, next: Next) -> laravel::Result<Response> {
+        let Some(player) = request.user::<U>().await? else {
+            return Authenticate.handle(request, next).await;
+        };
+        request.extensions_mut().insert(Player(player_id(&player)));
+        Ok(next.run(request).await)
+    }
+}
+
 /// `GET {path}/tickets/{ticket}`: the ticket, to a player on it, with its matchup once it's
 /// matched and their own seat once it's assigned, which no cache may keep. Any other id, a ULID
-/// or not, is `404 unknown_ticket`, so ids can't be probed.
-async fn show<U: Matchable + Authenticatable>(
-    Params(id): Params<String>,
-    Authenticated(player): Authenticated<U>,
-) -> laravel::Result<Response> {
-    let player = player_id(&player);
+/// or not, is `404 unknown_ticket`, so ids can't be probed, and so is every id to a signed-in
+/// user who isn't a `U`.
+async fn show(Params(id): Params<String>, request: Request) -> laravel::Result<Response> {
+    let player = request.extension::<Player>().map(|Player(player)| player);
     let ticket = match id.parse() {
         Ok(ticket) => Ticket::find(ticket).await?,
         Err(_) => None,
     };
-    let ticket = ticket
-        .filter(|ticket| ticket.players.contains(&player))
+    let (ticket, player) = ticket
+        .zip(player)
+        .filter(|(ticket, player)| ticket.players.contains(player))
         .ok_or(Error::UnknownTicket { ticket_id: id })?;
     let matchup = ticket.matchup().await?;
     Ok(
-        Json(json!({ "data": ticket.shown(matchup.as_ref(), Some(&player)) }))
+        Json(json!({ "data": ticket.shown(matchup.as_ref(), Some(player)) }))
             .with_header("cache-control", "no-store"),
     )
 }
 
 impl Ticket {
     /// The ticket as its players see it: the route's `data`, and the broadcast's `ticket`. While
-    /// it's `matched` or `assigned` it has its `matchup`, which is that one, with
-    /// `seat_of`'s own seat when it's given; the broadcast gives none. Its teams are their players
-    /// alone: a team's rating is the app's to show or keep.
+    /// it's `matched` or `assigned` it has its `matchup`, which is that one, with its status (a
+    /// `completed` one was played) and `seat_of`'s own seat when it's given; the broadcast gives
+    /// none. Its teams are their players alone: a team's rating is the app's to show or keep.
     pub(crate) fn shown(&self, matchup: Option<&Matchup>, seat_of: Option<&str>) -> Value {
         let in_matchup = matches!(self.status, TicketStatus::Matched | TicketStatus::Assigned);
         let matchup = matchup
@@ -78,6 +100,7 @@ impl Ticket {
             .map(|matchup| {
                 let mut shown = json!({
                     "id": matchup.id,
+                    "status": matchup.status,
                     "region": matchup.region,
                     "teams": matchup
                         .teams
@@ -85,6 +108,7 @@ impl Ticket {
                         .map(|team| json!({ "players": team.players }))
                         .collect::<Vec<_>>(),
                     "connection": matchup.connection,
+                    "completed_at": matchup.completed_at,
                 });
                 if let Some(player) = seat_of {
                     shown["seat"] = json!(matchup.seat(player));

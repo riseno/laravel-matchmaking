@@ -61,7 +61,7 @@ Ratings::record("ranked-2v2", match_id).team([&alice, &bob], 1).team([&carol, &d
 | `TicketReason` | Why an expired ticket ended: `no_match` or `hand_off_failed` |
 | `Rating`, `Equal`, `Overlap` | The rules: a rating window that widens, equal properties, overlapping lists |
 | `Matchup` | A model: the matcher's match: its queue, region, teams, players, status and connection |
-| `MatchupStatus` | `found`, `assigned`, `failed` |
+| `MatchupStatus` | `found`, `assigned`, `completed` (feature `game-server`: its match's result came), `failed` |
 | `HandOff`, `Assignment` | The seam that places a matchup where it plays, and its answer: a connection for everyone, a seat for each player |
 | `MatchFound`, `MatchAssigned` | The events: a matchup was found; its hand-off placed it |
 | `Ratings`, `PlayerRating` | The ratings facade and a player's rating in a queue |
@@ -385,9 +385,10 @@ WengLin::new() .beta(f64)
 GET {MATCHMAKING_PATH}/tickets/{ticket}            the signed-in player's ticket, or 404 unknown_ticket
 200 {"data": {"id": "01k7..", "queue": "ranked-2v2", "status": "assigned", "reason": null,
               "players": ["7", "9"], "regions": ["eu"], "created_at": "..", "expires_at": "..",
-              "matchup": {"id": "01k7..", "region": "eu", "teams": [{"players": ["7", "9"]}, ..],
+              "matchup": {"id": "01k7..", "status": "assigned", "region": "eu",
+                          "teams": [{"players": ["7", "9"]}, ..],
                           "connection": {"address": "203.0.113.7", "ports": {"game": 7777}},
-                          "seat": {"token": "v1...."}}}}
+                          "completed_at": null, "seat": {"token": "v1...."}}}}
 404 {"message": "We can't find that ticket.", "error": "unknown_ticket", "ticket_id": ".."}
 ```
 
@@ -397,13 +398,17 @@ GET {MATCHMAKING_PATH}/tickets/{ticket}            the signed-in player's ticket
 .middleware(Throttle::per_minute(120))      // route middleware in front of both
 .broadcast()                 // TicketUpdated on private-matchmaking.{player}, without the seat
 Matchmaking::channels::<User>(channel)   // in the app's channels file: the player alone may listen
-testing::assert_queued(&user, queue), assert_matched, assert_not_queued
+testing::assert_queued(&user, queue), assert_matched, assert_not_queued   // .in_organization(&org)
 ```
 
 - The route answers only a ticket the signed-in player is on: any other id, or one that isn't a
   ULID, is `404 unknown_ticket`, so ids can't be probed. A player sees their own `seat` alone.
   `matchup` is `null` unless the ticket is `matched` or `assigned`; `connection` and `seat` are
-  `null` until it's assigned, a stable shape for typed clients. A guest is laravel's own `401`.
+  `null` until it's assigned, a stable shape for typed clients. The matchup's `status` tells "go
+  and play" (`assigned`) from "you played" (`completed`, with `completed_at` and no seat: the
+  `MatchCompleted` listener drops the seats, credentials no one needs any more; dogfood finding
+  5). A guest is laravel's own `401`. The handler is a plain function behind a private middleware
+  that signs the player in, as Laravel Rust 0.4's `route:list` can't name a generic handler.
 - The teams are their players alone, in the route and the broadcast: a team's rating is in
   duels the opponent's exact rating, which apps usually keep hidden (the security review, the
   owner's call). The answer is `Cache-Control: no-store`, so no browser or proxy keeps a seat.
@@ -435,7 +440,8 @@ testing::assert_queued(&user, queue), assert_matched, assert_not_queued
   matchup's region (or the hand-off's own, for tickets that named none) with the matchup's teams
   (named `1`, `2`, ..) and properties as the session and `matchup.id` as the allocation key, and
   answers each player's `Seat` as their seat; `NoServerReady` is the routine retry above. A
-  listener on `MatchCompleted` records the ratings, keyed by the game match's id, and one on
+  listener on `MatchCompleted` marks the matchup `completed` and records the ratings, keyed by
+  the game match's id, and one on
   `MatchAbandoned` puts its tickets back to `searching` at the front, as a hand-off that ran out
   does, or expires them past their TTL. With a database for each organization, the allocation runs
   on the central database, where laravel-game-server's tables are. The allocation key is public

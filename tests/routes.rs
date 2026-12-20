@@ -109,9 +109,11 @@ async fn a_matched_ticket_shows_its_matchup_and_once_assigned_each_player_their_
         found["data"]["matchup"],
         json!({
             "id": matchup,
+            "status": "found",
             "region": "eu",
             "teams": [{ "players": ["1"] }, { "players": ["2"] }],
             "connection": null,
+            "completed_at": null,
             "seat": null,
         })
     );
@@ -139,6 +141,7 @@ async fn a_matched_ticket_shows_its_matchup_and_once_assigned_each_player_their_
         response.assert_ok();
         let body = response.json();
         assert_eq!(body["data"]["status"], "assigned");
+        assert_eq!(body["data"]["matchup"]["status"], "assigned");
         assert_eq!(body["data"]["matchup"]["connection"], connection);
         assert_eq!(body["data"]["matchup"]["seat"], json!({ "token": own }));
         assert!(
@@ -223,4 +226,23 @@ async fn matchmaking_path_moves_both_routes() {
         .acting_as(&user(1))
         .await
         .assert_not_found();
+}
+
+#[tokio::test]
+async fn route_list_names_both_routes_handler() {
+    let cluster = app_with(&[]).await;
+    let listed = cluster.app().command("route:list").await;
+    listed.assert_successful();
+    let routes: Vec<&str> = listed
+        .output()
+        .lines()
+        .filter(|line| line.contains("tickets/{ticket}"))
+        .collect();
+    assert_eq!(routes.len(), 2, "{}", listed.output());
+    for route in routes {
+        assert!(
+            route.contains("laravel_matchmaking::tickets::show"),
+            "{route}"
+        );
+    }
 }

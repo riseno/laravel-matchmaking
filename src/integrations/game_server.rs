@@ -1,6 +1,9 @@
 //! The `game-server` feature: [`GameServerHandOff`] allocates each matchup a match on
 //! laravel-game-server, keyed by the matchup, and that match's `MatchCompleted` and
-//! `MatchAbandoned` come back here: the players' ratings, or their tickets back in the queue.
+//! `MatchAbandoned` come back here: the matchup completed and the players' ratings, or their
+//! tickets back in the queue.
+
+use std::collections::BTreeMap;
 
 use laravel::container::Registrar;
 use laravel::db::{self, values};
@@ -8,6 +11,7 @@ use laravel::event::Event;
 use laravel::str::Ulid;
 use laravel::time::Timestamp;
 use laravel_game_server::{GameMatch, GameServers, MatchAbandoned, MatchCompleted, MatchResult};
+use serde_json::Value;
 
 use crate::events::broadcast::tickets_ended;
 use crate::integrations::organization::{central, current_organization, note_work, unscoped};
@@ -25,10 +29,10 @@ use crate::{
 /// player's seat is their `Seat`, with their own join token.
 ///
 /// `NoServerReady` is routine: the matcher logs it at `debug` and tries again on its next run,
-/// until the queue's hand-off timeout. When the match server reports the result, the players'
-/// ratings in the queue are recorded once, keyed by the match's id; when the match is abandoned,
-/// its tickets go back to searching at the front while their TTL lasts, and expire with
-/// `hand_off_failed` after.
+/// until the queue's hand-off timeout. When the match server reports the result, the matchup is
+/// `completed` and the players' ratings in the queue are recorded once, keyed by the match's id;
+/// when the match is abandoned, its tickets go back to searching at the front while their TTL
+/// lasts, and expire with `hand_off_failed` after.
 ///
 /// ```no_run
 /// use laravel::time::ToSpan;
@@ -171,7 +175,8 @@ impl HandOff for GameServerHandOff {
     }
 }
 
-/// The listeners on laravel-game-server's events: the ratings, and the tickets back.
+/// The listeners on laravel-game-server's events: the matchup completed and the ratings, or the
+/// tickets back.
 pub(crate) fn register(app: &mut Registrar) {
     app.events()
         .listen(async |event: Event<MatchCompleted>| {
@@ -206,12 +211,20 @@ async fn placed(game_match: &GameMatch) -> laravel::Result<Option<Matchup>> {
     }))
 }
 
-/// Records `result` of `game_match` in its matchup's queue's ratings, once: keyed by the match's
-/// id, so a second delivery changes nothing. Each team's place is its best player's.
+/// Marks `game_match`'s matchup `completed`, dropping its seats, and records `result` in its
+/// queue's ratings, once: keyed by the match's id, so a second delivery changes nothing. Each
+/// team's place is its best player's.
 async fn completed(game_match: &GameMatch, result: &MatchResult) -> laravel::Result<()> {
     let Some(matchup) = placed(game_match).await? else {
         return Ok(());
     };
+    Matchup::query()
+        .filter(of(&matchup) & Matchup::status.eq(MatchupStatus::Assigned))
+        .update()
+        .status(MatchupStatus::Completed)
+        .completed_at(Some(laravel::now().timestamp()))
+        .seats(None::<&BTreeMap<String, Value>>)
+        .await?;
     let mut ratings = Ratings::record(&matchup.queue, game_match.id.to_string());
     for team in matchup.teams.iter() {
         let place = result
@@ -242,7 +255,10 @@ async fn completed(game_match: &GameMatch, result: &MatchResult) -> laravel::Res
 /// wait, or `expired` with `hand_off_failed` once it's past, or once a player of it has queued
 /// again. Every step is conditional, so a second delivery finishes what the first left.
 async fn abandoned(event: &MatchAbandoned) -> laravel::Result<()> {
-    let Some(matchup) = placed(&event.game_match).await? else {
+    let Some(matchup) = placed(&event.game_match)
+        .await?
+        .filter(|matchup| matchup.status != MatchupStatus::Completed)
+    else {
         return Ok(());
     };
     let now = laravel::now().timestamp();

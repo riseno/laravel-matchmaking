@@ -36,7 +36,9 @@ pub struct MatchFound {
 /// The queue's hand-off placed a matchup: its tickets are `assigned`, and `matchup.connection`
 /// and each player's [`seat`](Matchup::seat) say where to play. It comes at least once, as
 /// [`MatchFound`] does. The seats are never serialized, as they're the players' credentials, so a
-/// queued listener reads them with `Matchup::query().find(event.matchup.id)`.
+/// queued listener reads them with `Matchup::query().find(event.matchup.id)`, or with the
+/// `organization` feature `Matchup::scoped().find(event.matchup.id)` (laravel-organization's
+/// prelude), as its guard refuses a query that names no organization.
 ///
 /// ```no_run
 /// use laravel::event::{Event, listener};

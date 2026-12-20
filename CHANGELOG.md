@@ -36,14 +36,16 @@ The first release, on Laravel Rust 0.4.
   its hand-off between deploys.
 - **The `game-server` feature**: `GameServerHandOff` allocates each matchup a match on
   laravel-game-server 0.1, keyed by `matchup.id`, with each player's `Seat` as their seat;
-  `NoServerReady` is the routine retry. `MatchCompleted` records the players' ratings once per
-  match, and `MatchAbandoned` puts the tickets back at the front while their TTL lasts, or expires
-  them with `hand_off_failed`.
+  `NoServerReady` is the routine retry. `MatchCompleted` marks the matchup `completed`
+  (`completed_at`, its seats dropped), so the ticket route tells "you played" from "go and play",
+  and records the players' ratings once per match; `MatchAbandoned` puts the tickets back at the
+  front while their TTL lasts, or expires them with `hand_off_failed`.
 - **The `organization` feature**: everything per laravel-organization 0.3 organization, behind its
   guard, failing closed (`Config`) with none current; the channel is
   `private-matchmaking.{organization}.{player}`; the matcher runs each organization that isn't
   trashed or suspended as itself; `migrations()` for `DatabasePerOrganization`, where the central
   database lists the organizations with work, so the matcher reaches their databases alone.
-- **Testing**: `testing::run_matcher`, `assert_queued`, `assert_matched`, `assert_not_queued`.
+- **Testing**: `testing::run_matcher`, `assert_queued`, `assert_matched`, `assert_not_queued`,
+  each with `.in_organization(&organization)` under the `organization` feature.
 - Tested with several apps as servers on SQLite, PostgreSQL 16 and MySQL 8.4, with a real match
   server against a real app over HTTP.

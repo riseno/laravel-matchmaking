@@ -82,6 +82,7 @@ pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
             table.text("last_error").nullable();
             table.timestamp("found_at");
             table.timestamp("assigned_at").nullable();
+            table.timestamp("completed_at").nullable();
             table.timestamps();
             // The matcher's: a queue's matchups whose hand-off is due.
             table

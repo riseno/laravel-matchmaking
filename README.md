@@ -263,14 +263,20 @@ providers.add(MatchmakingServiceProvider::new().queue(
   The match server checks the token with the client crate's `verify_join`.
 - **No server ready** is routine: like any hand-off error it's kept in `last_error`, logged at
   `debug` and tried again each run until the queue's `hand_off_timeout`.
-- **The result**, `MatchCompleted`, records the players' ratings in the matchup's queue, keyed by
-  the match's id, so a second delivery changes nothing. A team's place is its best player's.
+- **The result**, `MatchCompleted`, marks the matchup `completed` (`completed_at`, its seats
+  dropped, so the route tells a player "you played" from "go and play") and records the players'
+  ratings in the matchup's queue, keyed by the match's id, so a second delivery changes nothing.
+  A team's place is its best player's. A completed match is never abandoned after.
 - **An abandoned match**, `MatchAbandoned` (its server stopped beating or shut down before its
   result), fails the matchup, and each ticket goes back to searching at the front, keeping its wait
   and its TTL, with `hand_off_failed`; a ticket past its TTL, or of a player who queued again since,
   expires with `hand_off_failed`. Each step is conditional, so a second delivery finishes what the
   first left.
 - A match that no `GameServerHandOff` placed, as one the app allocates itself, is the app's alone.
+- **Your own listeners** on `MatchCompleted` and `MatchAbandoned` run as the match's organization
+  with the `organization` feature, and with a database for each organization on its database:
+  read central tables, such as your users, with laravel-organization's `central`, as in
+  `central(|| User::find(id))`.
 
 ## Follow a ticket
 
@@ -291,9 +297,20 @@ match ticket.as_ref().map(|ticket| ticket.status) {
 | --- | --- |
 | `searching` | Waiting for a matchup; `reason` is `hand_off_failed` if a matchup of it failed |
 | `matched` | In a matchup, `matchup_id` and `team` set; final in a queue without a hand-off |
-| `assigned` | Its matchup's hand-off placed it: `ticket.matchup()` says where to play |
+| `assigned` | Its matchup's hand-off placed it: `ticket.matchup()` says where to play, and its status whether it was played |
 | `cancelled` | `ticket.cancel()`: only a `searching` ticket; once matched it's `AlreadyMatched` |
 | `expired` | Its TTL passed: `reason` is `no_match`, or `hand_off_failed` when no server was free |
+
+A ticket's `reason` says why it was sent back to searching or expired, and it stays once the
+ticket is matched again: a ticket `assigned` with `hand_off_failed` had a matchup that failed
+first.
+
+| Matchup status | What it means |
+| --- | --- |
+| `found` | The matcher made it; its hand-off is running, or, in a queue without one, it's final |
+| `assigned` | Its hand-off placed it: go and play, with `connection` and your own seat |
+| `completed` | With the `game-server` feature, its match's result came: you played. Its seats are gone and `completed_at` is set |
+| `failed` | Its hand-off ran out, or its match was abandoned: its tickets went back to searching, or expired |
 
 A cancel of a ticket that ended already answers it as it is, so a retry is `Ok`. `Ticket::find`
 and `ticket.cancel()` don't know who's asking: before an app's own route shows or cancels a
@@ -330,15 +347,18 @@ let provider = MatchmakingServiceProvider::new()
 ```text
 200 {"data": {"id": "01k7..", "queue": "duel", "status": "assigned", "reason": null, "players": ["7"],
               "regions": ["eu"], "created_at": "..", "expires_at": "..",
-              "matchup": {"id": "01k7..", "region": "eu", "teams": [{"players": ["7"]}, {"players": ["9"]}],
-                          "connection": {"address": "203.0.113.7"}, "seat": {"token": ".."}}}}
+              "matchup": {"id": "01k7..", "status": "assigned", "region": "eu",
+                          "teams": [{"players": ["7"]}, {"players": ["9"]}],
+                          "connection": {"address": "203.0.113.7"}, "completed_at": null,
+                          "seat": {"token": ".."}}}}
 404 {"message": "We can't find that ticket.", "error": "unknown_ticket", "ticket_id": ".."}
 ```
 
 It answers a ticket only to a player on it, with that player's own seat alone, and
 `Cache-Control: no-store`, so no cache keeps the seat; any other id is `404`, so ids can't be
 probed. `matchup` is `null` until the ticket is matched, and `connection` and `seat` are `null`
-until it's assigned. The teams are their players alone: a team's rating (`Matchup.teams`) is the
+until it's assigned; once its match was played, its `status` is `completed`, with `completed_at`,
+and `seat` is `null` again. The teams are their players alone: a team's rating (`Matchup.teams`) is the
 app's to show or keep hidden. A guest gets laravel's own `401`.
 
 **Or listen.** With `.broadcast()`, each player gets `TicketUpdated` on
@@ -443,7 +463,9 @@ testing::assert_matched(&alice, "duel").await;                  // matched or as
 
 A failed assertion says where the ticket is: `player "1" isn't searching in queue "duel": their
 latest ticket, 01.., is matched, in matchup 01.. on team 1`. Move the test's clock to see a rating
-window widen or a TTL run out.
+window widen or a TTL run out. With the `organization` feature an assertion checks the current
+organization, or the one it names:
+`testing::assert_queued(&alice, "duel").in_organization(&acme).await`.
 
 ## Organizations
 
@@ -501,8 +523,9 @@ routing.web(|routes| {                                          // POST /broadca
 ```
 
 **A database for each organization**: with laravel-organization's `DatabasePerOrganization`, each
-organization's tables are in its own database, so add the crate's migrations to theirs. The
-provider migrates the central database with them too, where they stay empty.
+organization's tables are in its own database, so give it the crate's migrations beside your own:
+each `.migrations(..)` adds a set. The provider migrates the central database with them too,
+where they stay empty.
 
 ```rust,no_run
 # #[cfg(feature = "organization")] fn main() {
@@ -515,8 +538,11 @@ provider migrates the central database with them too, where they stay empty.
 # impl laravel_organization::HasOrganizations for User {}
 use laravel_organization::{DatabasePerOrganization, OrganizationServiceProvider};
 
+# fn organization_migrations() -> laravel::db::Migrations { laravel_matchmaking::migrations() }
 let organizations = OrganizationServiceProvider::<User>::new().isolation(
-    DatabasePerOrganization::new().migrations(laravel_matchmaking::migrations()), // and yours
+    DatabasePerOrganization::new()
+        .migrations(laravel_matchmaking::migrations())
+        .migrations(organization_migrations()),                  // your own, such as database/tenant
 );
 # }
 # #[cfg(not(feature = "organization"))] fn main() {}
@@ -532,13 +558,14 @@ unmatched until its TTL, when the player's next join expires it and lists the or
 database fails doesn't keep the others from theirs.
 
 laravel-game-server keeps its tables in the central database, where `GameServerHandOff`
-allocates. laravel-game-server 0.1.0 doesn't run on `DatabasePerOrganization` yet: its
+allocates. **Don't use `DatabasePerOrganization` with laravel-game-server 0.1.0**: its
 organization guard refuses a match server's registration (`POST /game/servers` is a `500`), and
 `FleetKey::issue`, `fleet_key.revoke()` and `game-server:fleet-key` write in the organization's
-database. Until a release fixes it, keep laravel-game-server's organizations in a shared database;
-inside an organization, `central(|| without_organization_scope(FleetKey::issue("eu-ranked")))` issues
-the organization's key and `central(|| without_organization_scope(key.revoke().now()))` revokes
-one.
+database. Isolation is one choice for the whole app, so with laravel-game-server 0.1.0 every
+organization shares the database. A test that does use a database for each organization issues an
+organization's key, or its `testing::ready_server`, on the central database with
+`central(|| without_organization_scope(FleetKey::issue("eu-ranked")))` inside the organization,
+and revokes one with `central(|| without_organization_scope(key.revoke().now()))`.
 
 ## Many app servers at once
 

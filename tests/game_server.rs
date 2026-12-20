@@ -289,10 +289,60 @@ async fn a_matchup_plays_on_a_real_match_server_and_its_result_rates_its_players
         rated.push(rating);
     }
 
-    // Delivered again, it changes nothing.
+    // It was played: the matchup is completed and its seats are gone, so the route tells "you
+    // played" from "go and play".
+    let played = matchup_of(&cluster, &tickets[0]).await;
+    assert_eq!(played.status, MatchupStatus::Completed);
+    let completed_at = played.completed_at.expect("completed_at");
+    assert_eq!(played.seat("1"), None);
+    let shown = cluster
+        .app()
+        .get(format!("/matchmaking/tickets/{}", tickets[0].id))
+        .acting_as(&user(1))
+        .await
+        .json();
+    let shown = &shown["data"];
+    assert_eq!(
+        (
+            &shown["status"],
+            &shown["matchup"]["status"],
+            &shown["matchup"]["seat"]
+        ),
+        (&json!("assigned"), &json!("completed"), &Value::Null)
+    );
+    assert_eq!(shown["matchup"]["completed_at"], json!(completed_at));
+    assert_eq!(shown["matchup"]["connection"]["match_id"], match_id);
+
+    // Delivered again, it changes nothing; and the match can't be abandoned once it was played.
     deliver_again::<MatchCompleted>(&cluster, 0, "MatchCompleted").await;
     for (player, before) in (1..=4).zip(&rated) {
         assert_eq!(&rating(&cluster, player).await, before, "player {player}");
+    }
+    let abandoned = cluster
+        .on(0, async || {
+            let payload: String = db::table("game_server_outbox")
+                .filter(col("name").eq("MatchCompleted"))
+                .value("payload")
+                .await
+                .unwrap()
+                .unwrap();
+            let completed: Value = serde_json::from_str(&payload).unwrap();
+            json!({ "game_match": completed["game_match"], "reason": "server_shutdown" })
+        })
+        .await;
+    let abandoned: MatchAbandoned = serde_json::from_value(abandoned).unwrap();
+    cluster
+        .on(0, async || {
+            laravel::event::dispatch(abandoned).await.unwrap()
+        })
+        .await;
+    let after = matchup_of(&cluster, &tickets[0]).await;
+    assert_eq!(
+        (after.status, after.completed_at),
+        (MatchupStatus::Completed, Some(completed_at))
+    );
+    for ticket in &tickets {
+        assert_eq!(find(&cluster, ticket).await.status, TicketStatus::Assigned);
     }
     server.shutdown().await.unwrap();
 }

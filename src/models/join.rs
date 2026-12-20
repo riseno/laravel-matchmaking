@@ -113,13 +113,18 @@ impl Matchmaking {
     /// [`Error::UnknownQueue`] for a queue that isn't defined; [`Error::Config`] with the
     /// `organization` feature and no organization current.
     pub async fn ticket_of<M: Matchable>(&self, player: &M) -> laravel::Result<Option<Ticket>> {
+        self.latest(&player_id(player)).await
+    }
+
+    /// [`ticket_of`](Self::ticket_of) by the player's id.
+    pub(crate) async fn latest(&self, player: &str) -> laravel::Result<Option<Ticket>> {
         Queues::current().await?.get(&self.queue)?;
         let organization_id = current_organization("Matchmaking::queue(..).ticket_of(..)")?;
         let latest = TicketRow::query()
             .filter(
                 TicketRow::organization_id.eq(organization_id)
                     & TicketRow::queue.eq(self.queue.as_str())
-                    & TicketRow::player_id.eq(player_id(player)),
+                    & TicketRow::player_id.eq(player),
             )
             .order_by(TicketRow::created_at.desc())
             .order_by(TicketRow::id.desc())

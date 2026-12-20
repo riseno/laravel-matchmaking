@@ -13,5 +13,5 @@
 mod assertions;
 mod matcher;
 
-pub use assertions::{assert_matched, assert_not_queued, assert_queued};
+pub use assertions::{PendingAssertion, assert_matched, assert_not_queued, assert_queued};
 pub use matcher::run_matcher;

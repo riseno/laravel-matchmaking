@@ -101,6 +101,56 @@ async fn every_call_outside_an_organization_fails_closed() {
     assert_eq!(kept.unwrap().status, TicketStatus::Searching);
 }
 
+#[tokio::test]
+async fn an_assertion_checks_the_organization_it_names_from_outside_it() {
+    let cluster = cluster_of(1, queues()).await;
+    let (tests, acme) = (
+        organization(ORGANIZATION, "Tests"),
+        cluster.organization(7, "Acme").await,
+    );
+    duel(&cluster, &acme, 1).await;
+    // From no organization at all, and from another one.
+    cluster
+        .app()
+        .scope(async || {
+            testing::assert_queued(&user(1), "duel")
+                .in_organization(&acme)
+                .await;
+            testing::assert_not_queued(&user(1), "duel")
+                .in_organization(&tests)
+                .await;
+        })
+        .await;
+    cluster
+        .on(0, async || {
+            testing::assert_queued(&user(1), "duel")
+                .in_organization(&acme)
+                .await;
+            testing::assert_not_queued(&user(1), "duel").await;
+        })
+        .await;
+
+    // A failure still names the test's own line.
+    let app = cluster.app().clone();
+    let panic = tokio::spawn(async move {
+        app.scope(async || {
+            testing::assert_matched(&user(1), "duel")
+                .in_organization(&acme)
+                .await;
+        })
+        .await;
+    })
+    .await
+    .expect_err("acme's ticket is searching")
+    .into_panic();
+    let panic = panic.downcast_ref::<String>().unwrap();
+    assert!(panic.starts_with("tests/organizations.rs:"), "{panic}");
+    assert!(
+        panic.contains("player \"1\" isn't in a matchup in queue \"duel\""),
+        "{panic}"
+    );
+}
+
 /// Places every matchup with [`Seats`], noting each call.
 #[derive(Clone, Default)]
 struct Noted(Arc<Mutex<Vec<Call>>>);

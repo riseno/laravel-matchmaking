@@ -47,8 +47,9 @@ impl fmt::Display for TicketStatus {
     }
 }
 
-/// Why an expired ticket ran out, for the player: [`message`](Self::message) says it in plain
-/// words.
+/// Why a ticket was sent back to searching or expired, for the player: [`message`](Self::message)
+/// says it in plain words. It stays once the ticket is matched again: an `assigned` ticket with
+/// `HandOffFailed` had a matchup that failed first.
 ///
 /// ```
 /// use laravel_matchmaking::TicketReason;
@@ -145,7 +146,7 @@ pub struct Ticket {
     pub organization_id: i64,
     pub queue: String,
     pub status: TicketStatus,
-    /// Why an expired ticket ran out.
+    /// Why it was sent back to searching or expired; kept once it's matched again.
     pub reason: Option<TicketReason>,
     /// Its players' ids, a party's several, in id order.
     pub players: Vec<String>,

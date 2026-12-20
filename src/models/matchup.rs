@@ -9,12 +9,13 @@ use laravel::time::Timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-/// Where a matchup is: found, placed by its queue's hand-off, or given up on.
+/// Where a matchup is: found, placed by its queue's hand-off, played, or given up on.
 ///
 /// ```
 /// use laravel_matchmaking::MatchupStatus;
 ///
 /// assert_eq!(MatchupStatus::Assigned.to_string(), "assigned");
+/// assert_eq!(MatchupStatus::Completed.to_string(), "completed");
 /// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, laravel::Enum)]
 #[serde(rename_all = "snake_case")]
@@ -22,8 +23,11 @@ use serde_json::Value;
 pub enum MatchupStatus {
     /// The matcher made it; in a queue with a hand-off, the hand-off is running.
     Found,
-    /// Its hand-off placed it: its `connection`, and a seat for each player.
+    /// Its hand-off placed it: its `connection`, and a seat for each player. Go and play.
     Assigned,
+    /// With the `game-server` feature, its match's result came: it was played, and its seats,
+    /// which no one needs any more, are gone.
+    Completed,
     /// Its hand-off kept failing past the queue's hand-off timeout, or with the `game-server`
     /// feature its match was abandoned before its result: its tickets went back to searching, or
     /// expired.
@@ -35,6 +39,7 @@ impl fmt::Display for MatchupStatus {
         formatter.write_str(match self {
             Self::Found => "found",
             Self::Assigned => "assigned",
+            Self::Completed => "completed",
             Self::Failed => "failed",
         })
     }
@@ -117,6 +122,8 @@ pub struct Matchup {
     pub last_error: Option<String>,
     pub found_at: Timestamp,
     pub assigned_at: Option<Timestamp>,
+    /// When its match's result came, with the `game-server` feature.
+    pub completed_at: Option<Timestamp>,
     pub created_at: Timestamp,
     pub updated_at: Timestamp,
 }

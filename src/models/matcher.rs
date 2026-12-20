@@ -896,7 +896,7 @@ mod tests {
                     assert_eq!(events, [Event::Found], "no MatchAssigned");
                     failed += 1;
                 }
-                MatchupStatus::Found => panic!("neither won"),
+                status => panic!("neither won: {status}"),
             }
         }
         assert!(
