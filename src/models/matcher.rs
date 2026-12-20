@@ -18,7 +18,9 @@ use serde_json::Value;
 use self::fill::{Candidate, Found};
 use crate::events::broadcast::tickets_ended;
 use crate::events::outbox::{self, Event, OutboxRow};
-use crate::integrations::organization::{as_tenant, current_organization, tenants, unscoped};
+use crate::integrations::organization::{
+    as_tenant, current_organization, idle, note_work, tenants, unscoped,
+};
 use crate::models::hand_off::DynHandOff;
 use crate::models::join::ATTEMPTS;
 use crate::models::queue::{Queue, Queues};
@@ -56,8 +58,8 @@ pub(crate) struct Ran {
 pub(crate) async fn run(now: Timestamp) -> laravel::Result<Ran> {
     let queues = Queues::current().await?.all();
     let mut runner = Runner::at(now);
-    for tenant in tenants(working(&queues, now).await?).await? {
-        let ran = as_tenant(&tenant, || Box::pin(runner.organization(&queues))).await;
+    for (tenant, noted) in tenants(|| working(&queues, now)).await? {
+        let ran = as_tenant(&tenant, || Box::pin(runner.organization(&queues, noted))).await;
         if let Err(error) = ran {
             runner
                 .errors
@@ -131,6 +133,19 @@ async fn has_work(organization_id: i64, queue: &Queue) -> laravel::Result<bool> 
                 & TicketRow::queue.eq(queue.name.as_str())
                 & TicketRow::status.is_in(working_statuses(queue)),
         )
+        .exists()
+        .await
+}
+
+/// Whether the organization has work in any of `queues`, or events not published yet.
+async fn busy(organization_id: i64, queues: &[Arc<Queue>]) -> laravel::Result<bool> {
+    for queue in queues {
+        if has_work(organization_id, queue).await? {
+            return Ok(true);
+        }
+    }
+    OutboxRow::query()
+        .filter(OutboxRow::organization_id.eq(organization_id) & OutboxRow::published_at.is_null())
         .exists()
         .await
 }
@@ -214,8 +229,13 @@ impl Runner {
     }
 
     /// One run of each of `queues` with work in the current organization, under its lease, then
-    /// the events earlier runs left there.
-    async fn organization(&mut self, queues: &[Arc<Queue>]) -> laravel::Result<()> {
+    /// the events earlier runs left there. An organization on the list of those with work, as
+    /// `noted`, comes off it if the run left it none.
+    async fn organization(
+        &mut self,
+        queues: &[Arc<Queue>],
+        noted: Option<Ulid>,
+    ) -> laravel::Result<()> {
         let organization_id = current_organization("matchmaking:match")?;
         for queue in queues {
             if !has_work(organization_id, queue).await? {
@@ -242,6 +262,11 @@ impl Runner {
         }
         let failed = outbox::publish_due(organization_id).await?;
         self.listeners.extend(failed);
+        if let Some(noted) = noted
+            && !busy(organization_id, queues).await?
+        {
+            idle(organization_id, noted).await?;
+        }
         Ok(())
     }
 
@@ -501,6 +526,9 @@ pub(crate) async fn fail(matchup: &Matchup, now: Timestamp) -> laravel::Result<b
     let Some((expired, back)) = failed else {
         return Ok(false);
     };
+    if back > 0 {
+        note_work(matchup.organization_id).await?;
+    }
     tickets_ended(matchup.organization_id, &matchup.tickets).await;
     tracing::warn!(
         matchup = %matchup.id,

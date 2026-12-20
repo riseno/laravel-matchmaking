@@ -7,16 +7,18 @@
 
 mod common;
 
+use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 
 use common::{
-    Cluster, ORGANIZATION, Seats, User, bare, cluster_of, cluster_with, error, organization,
+    Busy, Cluster, ORGANIZATION, Seats, User, bare, cluster_of, cluster_with, error, organization,
     queues, settings, signing_in, unscoped, user,
 };
 use laravel::broadcast::{self, Channels};
 use laravel::db::{self, col, values};
 use laravel::model::create;
 use laravel::testing::prelude::*;
+use laravel::time::ToSpan;
 use laravel_matchmaking::prelude::*;
 use laravel_matchmaking::testing;
 use laravel_organization::{
@@ -371,14 +373,20 @@ async fn a_request_sees_the_ticket_and_the_channel_of_the_organization_it_names_
 
 /// Instances whose organizations each have a database of their own, with the crate's tables.
 async fn databases(n: usize) -> Cluster {
-    let cluster = cluster_with(n, |url, _| {
+    databases_of(n, |_| queues()).await
+}
+
+/// [`databases`], with instance `i`'s matchmaking `provider(i)`.
+async fn databases_of(n: usize, provider: impl Fn(usize) -> MatchmakingServiceProvider) -> Cluster {
+    let cluster = cluster_with(n, |url, i| {
+        let provider = provider(i);
         bare(url)
             .with_env("ORGANIZATION_PROJECTS", "false")
-            .with_providers(|providers| {
+            .with_providers(move |providers| {
                 providers.add(OrganizationServiceProvider::<User>::new().isolation(
                     DatabasePerOrganization::new().migrations(laravel_matchmaking::migrations()),
                 ));
-                providers.add(queues());
+                providers.add(provider);
             })
     })
     .await;
@@ -489,4 +497,193 @@ async fn each_organization_with_a_database_of_its_own_keeps_its_queues_there() {
             .await;
         assert_eq!(left, 0, "{}", organization.name);
     }
+}
+
+/// A new organization `name`, made as a sign-up makes one, with its database.
+async fn made(cluster: &Cluster, name: &str) -> Organization {
+    cluster
+        .app()
+        .scope(async || {
+            create!(Organization {
+                name: name,
+                owner_id: 1
+            })
+            .await
+            .unwrap()
+        })
+        .await
+}
+
+/// The organizations' databases every query on the first instance reaches from now on.
+async fn reached(cluster: &Cluster) -> Arc<Mutex<BTreeSet<String>>> {
+    let reached = Arc::new(Mutex::new(BTreeSet::new()));
+    let noted = reached.clone();
+    cluster
+        .app()
+        .scope(async move || {
+            db::listen(move |query| {
+                if query.connection.starts_with("organization_") {
+                    noted.lock().unwrap().insert(query.connection.clone());
+                }
+            });
+        })
+        .await;
+    reached
+}
+
+#[tokio::test]
+async fn with_a_database_for_each_organization_the_matcher_reaches_only_those_with_work() {
+    let cluster = databases(1).await;
+    let mut organizations = Vec::new();
+    for name in ["Acme", "Globex", "Initech", "Umbrella"] {
+        organizations.push(made(&cluster, name).await);
+    }
+    let (acme, globex) = (&organizations[0], &organizations[1]);
+    duel(&cluster, acme, 1).await;
+    duel(&cluster, acme, 2).await;
+    let reached = reached(&cluster).await;
+    let run = async || {
+        reached.lock().unwrap().clear();
+        cluster.app().scope(testing::run_matcher).await;
+        reached.lock().unwrap().clone()
+    };
+    let database =
+        |organization: &Organization| BTreeSet::from([format!("organization_{}", organization.id)]);
+    assert_eq!(run().await, database(acme));
+    // Its duel matched for good, Acme has nothing left to do, so no run reaches it again.
+    assert_eq!(run().await, BTreeSet::new());
+    let ticket = duel(&cluster, globex, 1).await;
+    assert_eq!(run().await, database(globex));
+    assert_eq!(run().await, database(globex), "its ticket still waits");
+    let found = find(&cluster, globex, &ticket).await.unwrap();
+    assert_eq!(found.status, TicketStatus::Searching);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn joins_racing_runs_on_several_servers_leave_no_ticket_off_the_list() {
+    let cluster = databases(2).await;
+    let acme = made(&cluster, "Acme").await;
+    let mut player = 0;
+    for _ in 0..3 {
+        let tasks: Vec<_> = (0..24)
+            .map(|i| {
+                let (app, acme) = (cluster.apps[i % 2].clone(), acme.clone());
+                // Two in three are joins of new players, the rest runs of the matcher.
+                let join = (i % 3 != 2).then(|| {
+                    player += 1;
+                    player
+                });
+                tokio::spawn(async move {
+                    app.scope(async || match join {
+                        Some(player) => {
+                            common::within(&acme, async || {
+                                Matchmaking::queue("duel")
+                                    .join(&user(player))
+                                    .await
+                                    .unwrap();
+                            })
+                            .await;
+                        }
+                        None => testing::run_matcher().await,
+                    })
+                    .await;
+                })
+            })
+            .collect();
+        for task in tasks {
+            task.await.unwrap();
+        }
+    }
+    // Every join's ticket is on the list, so a run reaches it: none is left searching.
+    cluster.app().scope(testing::run_matcher).await;
+    let searching = cluster
+        .within(0, &acme, async || {
+            db::table("matchmaking_tickets")
+                .filter(col("status").eq(TicketStatus::Searching))
+                .count()
+                .await
+                .unwrap()
+        })
+        .await;
+    assert_eq!((player, searching), (48, 0));
+}
+
+#[tokio::test]
+async fn the_matcher_and_the_prune_go_on_past_an_organization_whose_database_fails() {
+    let cluster = databases(1).await;
+    // On the list, with a database that has none of the crate's tables, as one that broke since.
+    cluster.organization(5, "Broken").await;
+    cluster
+        .app()
+        .scope(async || {
+            db::table("matchmaking_organizations")
+                .insert(values! { organization_id: 5, noted: laravel::str::ulid() })
+                .await
+                .unwrap();
+        })
+        .await;
+    let good = made(&cluster, "Good").await;
+    cluster.travel_to("2026-12-20T09:00:00Z");
+    let ticket = duel(&cluster, &good, 1).await;
+    cluster.travel_to("2026-12-20T10:00:00Z");
+    let ran = cluster.app().command("matchmaking:match").await;
+    ran.assert_failed();
+    assert!(
+        ran.error_output().contains("organization 5 failed"),
+        "{}",
+        ran.error_output()
+    );
+    let expired = find(&cluster, &good, &ticket).await.unwrap();
+    assert_eq!(expired.status, TicketStatus::Expired);
+
+    cluster.travel_to("2026-12-29T10:00:00Z");
+    let pruned = cluster.app().command("matchmaking:prune").await;
+    pruned.assert_failed();
+    assert!(
+        pruned.error_output().contains("organization 5 failed"),
+        "{}",
+        pruned.error_output()
+    );
+    let left = cluster
+        .within(0, &good, async || {
+            db::table("matchmaking_tickets").count().await.unwrap()
+        })
+        .await;
+    assert_eq!(left, 0, "the organization after it was pruned");
+}
+
+#[tokio::test]
+async fn a_matchup_a_deploy_orphaned_goes_back_on_the_list_with_its_tickets() {
+    // Instance 0's duel has a hand-off that never finds a server, instance 1's none, as two deploys.
+    let cluster = databases_of(2, |i| {
+        let duel = Queue::define("duel")
+            .teams(2, 1)
+            .ticket_ttl(60.seconds())
+            .hand_off_timeout(10.seconds());
+        MatchmakingServiceProvider::new().queue(if i == 0 { duel.hand_off(Busy) } else { duel })
+    })
+    .await;
+    let acme = made(&cluster, "Acme").await;
+    cluster.travel_to("2026-12-20T09:00:00Z");
+    let alice = duel(&cluster, &acme, 1).await;
+    duel(&cluster, &acme, 2).await;
+    cluster.app().scope(testing::run_matcher).await;
+    // The new deploy runs: a matched ticket is no work without a hand-off, so Acme comes off the
+    // list.
+    cluster.apps[1].scope(testing::run_matcher).await;
+    // Alice's join fails the orphaned matchup and sends both tickets back to searching, so Acme
+    // goes back on the list and the next run matches them.
+    let refused = cluster
+        .within(1, &acme, async || {
+            Matchmaking::queue("duel").join(&user(1)).await.unwrap_err()
+        })
+        .await;
+    assert!(refused.is_already_queued(), "{refused}");
+    cluster.apps[1].scope(testing::run_matcher).await;
+    let alice = cluster
+        .within(1, &acme, async || {
+            Ticket::find(alice.id).await.unwrap().unwrap()
+        })
+        .await;
+    assert_eq!(alice.status, TicketStatus::Matched);
 }

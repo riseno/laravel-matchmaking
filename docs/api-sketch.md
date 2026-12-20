@@ -438,7 +438,9 @@ testing::assert_queued(&user, queue), assert_matched, assert_not_queued
   listener on `MatchCompleted` records the ratings, keyed by the game match's id, and one on
   `MatchAbandoned` puts its tickets back to `searching` at the front, as a hand-off that ran out
   does, or expires them past their TTL. With a database for each organization, the allocation runs
-  on the central database, where laravel-game-server's tables are.
+  on the central database, where laravel-game-server's tables are. The allocation key is public
+  (the matchup's players see the id), so a match allocated with it on other teams or with another
+  session isn't the matchup's: the hand-off refuses it.
 - **`organization`** puts the organization's id in the channel
   (`matchmaking.{organization}.{player}`), authorised only while it's current: two
   organizations' players of one id would share it otherwise.
@@ -448,6 +450,11 @@ testing::assert_queued(&user, queue), assert_matched, assert_not_queued
   closed with no organization current (`Config`), as laravel-leaderboard and laravel-game-server
   do; the matcher runs each active organization's queues as that organization, and the prune each
   database. The outbox carries `organization_id` too, so each organization's run publishes its own.
+  With a database for each organization, the central `matchmaking_organizations` lists the
+  organizations with work (`noted`, a ULID each time work comes), so a run reaches theirs alone: a
+  join and tickets sent back to searching note theirs after the commit, tried twice, and a run that
+  leaves one nothing to do clears the note it read, unless a newer one came. The prune goes through
+  every listed organization; one organization's failure doesn't stop the others'.
 
 ## Errors
 
@@ -477,6 +484,7 @@ Every table has `organization_id` (`0` without the `organization` feature) first
 | `matchmaking_ratings` | player and queue | `id`, `organization_id`, `queue`, `player_id` (binary on MySQL), `rating`, `deviation`, `volatility`, `games`, timestamps | unique `(organization_id, queue, player_id)` |
 | `matchmaking_results` | result applied to the ratings | `id`, `organization_id`, `queue`, `result_key` (binary on MySQL), `created_at` | unique `(organization_id, queue, result_key)`; `(created_at)` |
 | `matchmaking_outbox` | event of a matchup | `id`, `organization_id`, `matchup_id` ULID, `event` (`found`, `assigned`), `attempts`, `locked_until`, `published_at`, `last_error`, `created_at` | unique `(matchup_id, event)`; `(published_at, id)`; `(organization_id, published_at, id)` |
+| `matchmaking_organizations` | organization matchmaking has been in, with `DatabasePerOrganization` (central) | `organization_id`, `noted` ULID (`NULL` without work) | primary `organization_id` |
 
 ## Race-free on any number of app servers (owner's rule 4)
 

@@ -81,7 +81,7 @@ laravel_matchmaking::migrations() -> Migrations              // feature organiza
 | `Ratings::record(queue, key)` `.team(players, place)` `.place(&player, place)` `.await -> Recorded { applied, ratings }` | A result, applied once per key: `applied` is `false` for a key applied already, `ratings` are its players' now, in the order it named them; place 1 is first and equal places draw; `Invalid` for no players, a team of none, one team, a player twice, more than 100 players, a place of 0, or a key empty, over 128 characters or with a control character |
 | `PlayerRating` | Model of `matchmaking_ratings`: `rating`, `deviation`, `volatility`, `games` |
 | `Matchmaking::channels::<U>(channel)` | Authorises `private-matchmaking.{player}` for the signed-in `U` of that id alone, in the app's channels file; with `organization`, `private-matchmaking.{organization}.{player}`, only while that organization is current |
-| `GameServerHandOff` | A `HandOff` that allocates on laravel-game-server: in the matchup's region, else `.region(r)`'s (a matchup with neither fails its call); `.fleet(f)` and `.label(k, v)` narrow the servers; teams `1`, `2`, ..; `matchup.properties` as the session; `matchup.id` as the allocation key. Its connection is the `Allocation` without the join tokens, each player's seat their `Seat` |
+| `GameServerHandOff` | A `HandOff` that allocates on laravel-game-server: in the matchup's region, else `.region(r)`'s (a matchup with neither fails its call); `.fleet(f)` and `.label(k, v)` narrow the servers; teams `1`, `2`, ..; `matchup.properties` as the session; `matchup.id` as the allocation key, and a match allocated with it on other teams or with another session is refused. Its connection is the `Allocation` without the join tokens, each player's seat their `Seat` |
 | `laravel_matchmaking::migrations()` | The crate's migrations, for `DatabasePerOrganization::new().migrations(..)` |
 | `testing::run_matcher().await` | One run of every queue, now; panics with the run's error |
 | `testing::assert_queued`, `assert_matched`, `assert_not_queued` `(&player, queue).await` | The player's latest ticket `searching`, `matched` or `assigned`, or none open; a failure says where the ticket is |
@@ -125,7 +125,12 @@ ticket route (a `500`); the `testing` assertions panic saying so. `Ticket`'s row
 `#[belongs_to_organization]`, so the guard refuses a query of them that names no organization.
 `matchmaking:match` runs each organization that isn't trashed or suspended as that organization,
 and `matchmaking:prune` every organization's rows; with `DatabasePerOrganization`, each in the
-organization's own database.
+organization's own database, and only the organizations `matchmaking_organizations` lists: a join
+and tickets sent back to searching list theirs after their commit, and a run that leaves one
+nothing to do takes it off. A ticket whose server died between its commit and that write waits
+unmatched until its TTL. One organization's failure doesn't stop the others' runs or prunes.
+laravel-game-server 0.1.0 refuses its match servers' registration under `DatabasePerOrganization`
+(README "Organizations").
 
 ## Commands
 
@@ -165,3 +170,4 @@ binary collation, as MySQL's default ignores case and accents.
 | `matchmaking_ratings` | player and queue | `(organization_id, queue, player_id)` |
 | `matchmaking_results` | result applied to the ratings | `(organization_id, queue, result_key)` |
 | `matchmaking_outbox` | event of a matchup, published at least once by its organization's run | `(matchup_id, event)` |
+| `matchmaking_organizations` | organization matchmaking has been in, on the central database with `DatabasePerOrganization` (empty otherwise): `noted` while it has work | `organization_id` |

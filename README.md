@@ -252,7 +252,10 @@ providers.add(MatchmakingServiceProvider::new().queue(
 - **The allocation** is in the matchup's region, the first its tickets share, or the hand-off's
   `region` when they named none; on its `fleet` and `label`s if it has them; with the teams `1`,
   `2`, .. and `matchup.properties` as the session. Its allocation key is `matchup.id`, so a
-  hand-off called again for one matchup gets the same match.
+  hand-off called again for one matchup gets the same match. The id isn't a secret (the route
+  shows it to the matchup's players), so a match the app allocated itself with that key, on other
+  teams or with another session, is refused rather than handed to the matchup: never let a caller
+  choose an allocation key.
 - **The players**: the matchup's `connection` is the allocation, `match_id`, `server_id`,
   `fleet`, `region`, `address`, `ports` and `join_tokens_expire_at`, without the join tokens; each
   player's seat is their own `Seat`, `match_id`, `player`, `address`, `ports`, `token` and
@@ -519,11 +522,23 @@ let organizations = OrganizationServiceProvider::<User>::new().isolation(
 # #[cfg(not(feature = "organization"))] fn main() {}
 ```
 
-The matcher then runs every organization that isn't trashed or suspended, on every server, each
-in its own database. laravel-game-server keeps its tables in the central database, where
-`GameServerHandOff` allocates; a fleet key, which laravel-game-server 0.1 writes in the current
-organization's database, is issued there with
-`central(|| without_organization_scope(FleetKey::issue("eu-ranked")))` inside the organization.
+The central database lists the organizations with matchmaking work, so the matcher reaches
+their databases alone, each in its own as that organization, not every organization's every
+second on every server: a join, and a matchup that sends its tickets back to searching, list their
+organization right after their commit (tried twice), and a run that leaves an organization nothing
+to do takes it off. A server that dies between a join's commit and that write leaves its ticket
+unmatched until its TTL, when the player's next join expires it and lists the organization again.
+`matchmaking:prune` goes through every organization matchmaking has been in, and one whose
+database fails doesn't keep the others from theirs.
+
+laravel-game-server keeps its tables in the central database, where `GameServerHandOff`
+allocates. laravel-game-server 0.1.0 doesn't run on `DatabasePerOrganization` yet: its
+organization guard refuses a match server's registration (`POST /game/servers` is a `500`), and
+`FleetKey::issue`, `fleet_key.revoke()` and `game-server:fleet-key` write in the organization's
+database. Until a release fixes it, keep laravel-game-server's organizations in a shared database;
+inside an organization, `central(|| without_organization_scope(FleetKey::issue("eu-ranked")))` issues
+the organization's key and `central(|| without_organization_scope(key.revoke().now()))` revokes
+one.
 
 ## Many app servers at once
 

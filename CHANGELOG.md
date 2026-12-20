@@ -42,7 +42,8 @@ The first release, on Laravel Rust 0.4.
 - **The `organization` feature**: everything per laravel-organization 0.3 organization, behind its
   guard, failing closed (`Config`) with none current; the channel is
   `private-matchmaking.{organization}.{player}`; the matcher runs each organization that isn't
-  trashed or suspended as itself; `migrations()` for `DatabasePerOrganization`.
+  trashed or suspended as itself; `migrations()` for `DatabasePerOrganization`, where the central
+  database lists the organizations with work, so the matcher reaches their databases alone.
 - **Testing**: `testing::run_matcher`, `assert_queued`, `assert_matched`, `assert_not_queued`.
 - Tested with several apps as servers on SQLite, PostgreSQL 16 and MySQL 8.4, with a real match
   server against a real app over HTTP.

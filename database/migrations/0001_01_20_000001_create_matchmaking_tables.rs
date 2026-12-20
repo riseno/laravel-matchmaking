@@ -107,6 +107,15 @@ pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
                 .name("matchmaking_queues_unique");
         })
         .await?;
+    // With laravel-organization's database for each organization, the central database's list of
+    // the organizations matchmaking has been in: `noted` while one has work, so the matcher runs
+    // those alone, and `NULL` once a run left it none.
+    tx.schema()
+        .create("matchmaking_organizations", |table| {
+            table.big_integer("organization_id").primary();
+            table.ulid("noted").nullable();
+        })
+        .await?;
     // One rating per player and queue.
     tx.schema()
         .create("matchmaking_ratings", |table| {

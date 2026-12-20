@@ -15,7 +15,8 @@ use laravel::testing::prelude::*;
 use laravel::time::{Timestamp, ToSpan};
 use laravel_game_server::testing as game_servers;
 use laravel_game_server::{
-    Fleet, FleetKey, GameMatch, GameServerServiceProvider, MatchAbandoned, MatchCompleted,
+    Fleet, FleetKey, GameMatch, GameServerServiceProvider, GameServers, MatchAbandoned,
+    MatchCompleted,
 };
 use laravel_game_server_client::{GameServer as MatchServer, Registration};
 use laravel_matchmaking::prelude::*;
@@ -559,13 +560,96 @@ async fn with_a_database_for_each_organization_the_match_is_central_and_its_end_
 
     cluster.travel_to("2026-12-20T09:01:01Z");
     cluster.app().scope(game_servers::sweep).await;
-    let alice = cluster
+    let back = cluster
         .within(0, &acme, async || {
             Ticket::find(alice.id).await.unwrap().unwrap()
         })
         .await;
     assert_eq!(
-        (alice.status, alice.reason),
+        (back.status, back.reason),
         (TicketStatus::Searching, Some(TicketReason::HandOffFailed))
     );
+
+    // Back on the list of the organizations with work, so the next run plays them again.
+    cluster
+        .within(0, &acme, async || {
+            laravel_organization::central(|| {
+                laravel_organization::without_organization_scope(game_servers::ready_server(
+                    "eu-slow",
+                ))
+            })
+            .await
+        })
+        .await;
+    cluster.app().scope(testing::run_matcher).await;
+    let again = cluster
+        .within(0, &acme, async || {
+            Ticket::find(alice.id).await.unwrap().unwrap()
+        })
+        .await;
+    assert_eq!(again.status, TicketStatus::Assigned);
+}
+
+#[tokio::test]
+async fn a_match_the_app_allocated_with_a_matchups_id_isnt_the_matchups_unless_it_is_the_same() {
+    let cluster = cluster(1, 300).await;
+    for player in 1..=8 {
+        cluster
+            .on(0, async || {
+                Matchmaking::queue("ranked-2v2")
+                    .join(&user(player))
+                    .await
+                    .unwrap()
+            })
+            .await;
+    }
+    // No server yet: both matchups wait for theirs.
+    run(&cluster).await;
+    let matchups = cluster
+        .on(0, async || unscoped(Matchup::query().get()).await.unwrap())
+        .await;
+    assert_eq!(matchups.len(), 2);
+    cluster
+        .on(0, async || {
+            game_servers::ready_server("eu-ranked").capacity(2).await
+        })
+        .await;
+    // The app's own allocations with each matchup's id as the key, which its players see: the same
+    // players on other teams, and the same teams with another session.
+    for (matchup, swapped) in matchups.iter().zip([true, false]) {
+        let (red, blue) = (&matchup.teams[0].players, &matchup.teams[1].players);
+        let (one, two) = if swapped {
+            (vec![&red[0], &blue[0]], vec![&red[1], &blue[1]])
+        } else {
+            (red.iter().collect(), blue.iter().collect())
+        };
+        let key = matchup.id.to_string();
+        cluster
+            .on(0, async || {
+                GameServers::allocate("eu")
+                    .fleet("eu-ranked")
+                    .allocation_key(key)
+                    .team("1", one)
+                    .team("2", two)
+                    .session(json!({ "map": "theirs" }))
+                    .await
+                    .unwrap()
+            })
+            .await;
+    }
+    run(&cluster).await;
+    for matchup in &matchups {
+        let id = matchup.id;
+        let after = cluster
+            .on(0, async move || {
+                unscoped(Matchup::query().find(id)).await.unwrap().unwrap()
+            })
+            .await;
+        assert_eq!(
+            (after.status, &after.connection),
+            (MatchupStatus::Found, &None)
+        );
+        let error = after.last_error.unwrap_or_default();
+        assert!(error.contains("other teams or another session"), "{error}");
+    }
 }

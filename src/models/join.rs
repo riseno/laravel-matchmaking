@@ -10,7 +10,7 @@ use laravel::str::Ulid;
 use laravel::time::Timestamp;
 use serde_json::{Map, Value};
 
-use crate::integrations::organization::{current_organization, unscoped};
+use crate::integrations::organization::{current_organization, note_work, unscoped};
 use crate::models::matcher::fail;
 use crate::models::player::player_id;
 use crate::models::queue::{Queue, Queues, is_name};
@@ -416,6 +416,7 @@ async fn join(pending: PendingJoin) -> laravel::Result<Ticket> {
             Blocked::Orphaned(matchup) => end_orphaned(organization_id, matchup, now).await?,
         }
     }
+    note_work(organization_id).await?;
     Ok(Ticket {
         id: ticket_id,
         organization_id,

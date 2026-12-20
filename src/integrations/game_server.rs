@@ -10,7 +10,7 @@ use laravel::time::Timestamp;
 use laravel_game_server::{GameMatch, GameServers, MatchAbandoned, MatchCompleted, MatchResult};
 
 use crate::events::broadcast::tickets_ended;
-use crate::integrations::organization::current_organization;
+use crate::integrations::organization::{central, current_organization, note_work, unscoped};
 use crate::models::matcher::of;
 use crate::models::ticket::TicketRow;
 use crate::{
@@ -116,6 +116,10 @@ impl HandOff for GameServerHandOff {
                 matchup.id
             )));
         };
+        let teams: Vec<(String, &Vec<String>)> = (1_u32..)
+            .zip(matchup.teams.iter())
+            .map(|(name, team)| (name.to_string(), &team.players))
+            .collect();
         let mut request = GameServers::allocate(region)
             .allocation_key(matchup.id.to_string())
             .session(matchup.properties.clone());
@@ -125,10 +129,38 @@ impl HandOff for GameServerHandOff {
         for (key, value) in &self.labels {
             request = request.label(key, value);
         }
-        for (team, players) in (1_u32..).zip(matchup.teams.iter()) {
-            request = request.team(team.to_string(), &players.players);
+        for (name, players) in &teams {
+            request = request.team(name, *players);
         }
-        let allocation = central(request).await?;
+        let allocation = central(|| request).await?;
+        // The key is the matchup's id, which its players see: laravel-game-server answers a match
+        // allocated with it before, for the same players, so one the app allocated with it, on
+        // other teams or with another session, isn't this matchup's.
+        let game_match = central(|| {
+            unscoped(
+                GameMatch::query()
+                    .filter(
+                        GameMatch::organization_id.eq(matchup.organization_id)
+                            & GameMatch::id.eq(allocation.match_id),
+                    )
+                    .first(),
+            )
+        })
+        .await?;
+        let ours = game_match.is_some_and(|game_match| {
+            game_match.session == matchup.properties
+                && game_match
+                    .teams
+                    .iter()
+                    .map(|team| (&team.name, &team.players))
+                    .eq(teams.iter().map(|(name, players)| (name, *players)))
+        });
+        if !ours {
+            return Err(laravel::Error::msg(format!(
+                "match {} has matchup {}'s id as its allocation key but other teams or another session: the app allocated it with that key itself, so the matchup takes no seat in it",
+                allocation.match_id, matchup.id
+            )));
+        }
         let mut assignment = Assignment::new(serde_json::to_value(&allocation)?);
         for player in matchup.players.iter() {
             if let Some(seat) = allocation.seat(player) {
@@ -137,19 +169,6 @@ impl HandOff for GameServerHandOff {
         }
         Ok(assignment)
     }
-}
-
-/// Runs `work` on the central database: laravel-game-server keeps its fleets in one database,
-/// whatever laravel-organization's isolation.
-#[cfg(feature = "organization")]
-async fn central<F: IntoFuture>(work: F) -> F::Output {
-    laravel_organization::central(|| work).await
-}
-
-/// Runs `work`.
-#[cfg(not(feature = "organization"))]
-async fn central<F: IntoFuture>(work: F) -> F::Output {
-    work.await
 }
 
 /// The listeners on laravel-game-server's events: the ratings, and the tickets back.
@@ -240,6 +259,8 @@ async fn abandoned(event: &MatchAbandoned) -> laravel::Result<()> {
     for ticket in matchup.tickets.iter() {
         back += u64::from(reopen(&matchup, *ticket, now).await?);
     }
+    // On every delivery, so one whose note failed is noted by the next.
+    note_work(matchup.organization_id).await?;
     let expired = TicketRow::query()
         .filter(assigned(&matchup))
         .update_values(values! {
