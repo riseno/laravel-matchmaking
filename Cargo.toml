@@ -1,0 +1,38 @@
+[package]
+name = "laravel-matchmaking"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+description = "Matchmaking for Laravel Rust: queues defined in code, players and parties matched by skill rating and region with rules that widen as they wait, one open ticket per player, a matcher that never puts one ticket in two matches on any number of app servers, a hand-off to where the match plays, and Glicko-2, Elo or Weng-Lin ratings."
+license = "MIT"
+readme = "README.md"
+repository = "https://github.com/riseno/laravel-matchmaking"
+homepage = "https://packages.atomesh.io/packages/laravel-matchmaking"
+keywords = ["gamedev", "matchmaking", "multiplayer", "laravel"]
+categories = ["game-development", "web-programming", "database"]
+exclude = [".cargo", ".env", "*.sqlite*"]
+# Pass 1: no release until the owner approves one.
+publish = false
+
+[package.metadata.docs.rs]
+# Models need a database driver to build.
+features = ["laravel/database-sqlite"]
+
+[features]
+default = []
+# Room for two features in a later step, once their crates are on crates.io:
+# `game-server` (laravel-game-server: allocate each matchup, ratings from MatchCompleted) and
+# `organization` (laravel-organization 0.3: queues, tickets and ratings per organization).
+
+[dependencies]
+laravel = { package = "laravel-rust", version = "=0.4.0", default-features = false, features = ["database"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# Glicko-2, Elo and Weng-Lin; no dependencies of its own.
+skillratings = "0.29"
+thiserror = "2"
+tracing = "0.1"
+
+[dev-dependencies]
+laravel = { package = "laravel-rust", version = "=0.4.0", default-features = false, features = ["database-sqlite"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
