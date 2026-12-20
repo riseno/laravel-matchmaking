@@ -117,7 +117,9 @@ let brawl = Queue::define("brawl").players(4, 8).rule(Overlap::on("maps").option
   property, an `Overlap` of lists; `optional_after` drops a rule for a ticket that waited that
   long. A rule's property is required on every ticket. Regions need no rule.
 - **The ticket TTL**: 5 minutes unless it's set. **The ratings**: Glicko-2 unless it's `Elo` or
-  `WengLin`. **The hand-off**: none unless it's set, with a `hand_off_timeout` of 30 s.
+  `WengLin`, for the queue's life: ratings keep the numbers of the system that wrote them, and an
+  Elo or Weng-Lin rating never moves under Glicko-2, so a new system takes a new queue name.
+  **The hand-off**: none unless it's set, with a `hand_off_timeout` of 30 s.
 
 Boot refuses a queue that can't work, with an error that names it and what to fix:
 `Queue::define("q") has .players(4, 2): give 2 ≤ min ≤ max ≤ 100, such as .players(4, 8)`.
@@ -401,9 +403,10 @@ one open ticket per player is a unique index on the open rows, and a ticket's st
 by an `UPDATE` of all its rows from the status it had, counted, so a cancel racing the matcher's
 claim ends one way or the other, never half, and no ticket is ever in two matchups. Each queue's
 lease only saves the servers work, and a queue whose run fails doesn't keep the others from
-theirs. Events go through an outbox, written with the change. Nothing
-uses a cache lock, which deadlocks on MySQL's database store. The tests race several apps as
-servers on SQLite, PostgreSQL 16 and MySQL 8.4.
+theirs. Events go through an outbox, written with the change. Nothing uses a cache lock, which
+deadlocks on MySQL's database store. Each server's clock decides when a ticket expires and how
+far a window has widened, so keep them on NTP: a server whose clock runs ahead expires tickets
+early. The tests race several apps as servers on SQLite, PostgreSQL 16 and MySQL 8.4.
 
 ## Testing the crate
 
