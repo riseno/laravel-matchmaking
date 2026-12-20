@@ -407,6 +407,8 @@ async fn weng_lin_rates_every_team_at_once() {
 #[tokio::test]
 async fn a_result_recorded_again_changes_nothing_and_answers_the_ratings_as_they_are() {
     let cluster = cluster(2).await;
+    // A clock finer than the database's microseconds, as Linux's is.
+    cluster.travel_to("2026-12-20T09:00:00.123456789Z");
     let first = record(
         &cluster,
         0,

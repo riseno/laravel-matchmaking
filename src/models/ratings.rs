@@ -244,13 +244,15 @@ impl IntoFuture for PendingRatings {
 async fn record(pending: PendingRatings) -> laravel::Result<Recorded> {
     let queue = Queues::current().await?.get(&pending.queue)?;
     let players = pending.check()?;
+    // To the microsecond, as the database keeps it, so the answer is what a read gives.
+    let now = Timestamp::from_microsecond(laravel::now().timestamp().as_microsecond())?;
     let recording = Recording {
         organization_id: current_organization("Ratings::record(..)")?,
         queue: &queue,
         result_key: &pending.result_key,
         teams: &pending.teams,
         players: &players,
-        now: laravel::now().timestamp(),
+        now,
     };
     // Boxed: the transaction holds its body inline on the stack in debug builds.
     db::transaction_with_attempts(ATTEMPTS, async |_| Box::pin(recording.apply()).await).await
