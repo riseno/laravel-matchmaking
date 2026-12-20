@@ -52,6 +52,8 @@ async fn shown(cluster: &Cluster, uri: &str, player: u64) -> Value {
 #[tokio::test]
 async fn a_player_sees_their_own_ticket_and_every_other_id_is_unknown() {
     let cluster = app_with(&[]).await;
+    // A whole second: `join` answers the clock's nanoseconds, which the database cuts.
+    cluster.travel_to("2026-12-20T09:00:00Z");
     let ticket = duel(&cluster, 1).await;
     let uri = format!("/matchmaking/tickets/{}", ticket.id);
     assert_eq!(
