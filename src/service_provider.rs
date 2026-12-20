@@ -186,6 +186,8 @@ impl ServiceProvider for MatchmakingServiceProvider {
         if self.broadcast {
             crate::events::broadcast::register(app);
         }
+        #[cfg(feature = "game-server")]
+        crate::integrations::game_server::register(app);
         if let Some(routes) = &self.routes {
             routes(app, &self.middleware);
         }

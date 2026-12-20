@@ -8,13 +8,15 @@ use laravel::db::{self, Decode, IntoExpr};
 use laravel::time::{SignedDuration, Timestamp};
 
 use crate::MatchmakingConfig;
+use crate::integrations::organization::each_database;
 
 /// How many rows a statement deletes.
 const CHUNK: u64 = 1_000;
 
 /// Delete what matchmaking no longer needs, in every organization: tickets that ended, matchups,
 /// published outbox rows and result keys, older than `MATCHMAKING_PRUNE_AFTER_DAYS`. Ratings
-/// stay. Every statement is idempotent, so every server runs it.
+/// stay. Every statement is idempotent, so every server runs it. With a database for each
+/// organization, it prunes each one's.
 #[derive(clap::Parser)]
 #[command(name = "matchmaking:prune")]
 pub(crate) struct Prune {}
@@ -28,10 +30,18 @@ impl Prune {
     ) -> laravel::Result<()> {
         let days = config.prune_after_days;
         let before = laravel::now().timestamp() - SignedDuration::from_hours(24 * i64::from(days));
-        let tickets = prune::<u64>("matchmaking_tickets", "ended_at", before).await?;
-        let matchups = prune::<String>("matchmaking_matchups", "created_at", before).await?;
-        let outbox = prune::<u64>("matchmaking_outbox", "published_at", before).await?;
-        let results = prune::<u64>("matchmaking_results", "created_at", before).await?;
+        let pruned = each_database(|| async move {
+            Ok([
+                prune::<u64>("matchmaking_tickets", "ended_at", before).await?,
+                prune::<String>("matchmaking_matchups", "created_at", before).await?,
+                prune::<u64>("matchmaking_outbox", "published_at", before).await?,
+                prune::<u64>("matchmaking_results", "created_at", before).await?,
+            ])
+        })
+        .await?;
+        let [tickets, matchups, outbox, results] = pruned.iter().fold([0; 4], |sum, pruned| {
+            [0, 1, 2, 3].map(|i| sum[i] + pruned[i])
+        });
         let count = |n: u64, what: &str| format!("{n} {what}{}", if n == 1 { "" } else { "s" });
         console.info(format!(
             "Pruned {}, {}, {} and {} older than {}.",

@@ -4,12 +4,12 @@
 
 mod common;
 
-use std::fmt::{self, Write};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use common::{Busy, Cluster, Seats, application, cluster_of, cluster_with, queues, user};
+use common::{
+    Busy, Cluster, Logs, Seats, application, cluster_of, cluster_with, queues, unscoped, user,
+};
 use laravel::db::{self, col};
 use laravel::event::Event;
 use laravel::testing::prelude::*;
@@ -92,12 +92,14 @@ async fn matchup_of(cluster: &Cluster, ticket: &Ticket) -> Matchup {
 async fn matchups(cluster: &Cluster) -> Vec<Matchup> {
     cluster
         .on(0, async || {
-            Matchup::query()
-                .order_by(Matchup::found_at.asc())
-                .order_by(Matchup::id.asc())
-                .get()
-                .await
-                .unwrap()
+            unscoped(
+                Matchup::query()
+                    .order_by(Matchup::found_at.asc())
+                    .order_by(Matchup::id.asc())
+                    .get(),
+            )
+            .await
+            .unwrap()
         })
         .await
 }
@@ -138,12 +140,14 @@ async fn a_hand_off_assigns_the_matchup_and_keeps_each_players_seat_encrypted() 
     let id = matchup.id;
     let stored: String = cluster
         .on(0, async || {
-            db::table("matchmaking_matchups")
-                .filter(col("id").eq(id))
-                .value("seats")
-                .await
-                .unwrap()
-                .unwrap()
+            unscoped(
+                db::table("matchmaking_matchups")
+                    .filter(col("id").eq(id))
+                    .value("seats"),
+            )
+            .await
+            .unwrap()
+            .unwrap()
         })
         .await;
     assert!(!stored.contains("secret"), "encrypted: {stored}");
@@ -310,56 +314,6 @@ async fn tickets_whose_hand_off_fails_until_their_ttl_expire_with_hand_off_faile
         (bob.status, bob.reason),
         (TicketStatus::Expired, Some(TicketReason::HandOffFailed))
     );
-}
-
-/// The crate's log lines on this thread: each one's level and its message and fields.
-#[derive(Clone, Default)]
-struct Logs(Arc<Mutex<Vec<(tracing::Level, String)>>>);
-
-impl Logs {
-    fn at(&self, level: tracing::Level) -> Vec<String> {
-        let lines = self.0.lock().unwrap();
-        lines
-            .iter()
-            .filter(|(at, _)| *at == level)
-            .map(|(_, line)| line.clone())
-            .collect()
-    }
-}
-
-impl tracing::Subscriber for Logs {
-    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
-        true
-    }
-
-    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-        tracing::span::Id::from_u64(1)
-    }
-
-    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
-
-    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
-
-    fn event(&self, event: &tracing::Event<'_>) {
-        struct Line(String);
-        impl tracing::field::Visit for Line {
-            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn fmt::Debug) {
-                let _ = write!(self.0, " {}={value:?}", field.name());
-            }
-        }
-        if event.metadata().target().starts_with("laravel_matchmaking") {
-            let mut line = Line(String::new());
-            event.record(&mut line);
-            self.0
-                .lock()
-                .unwrap()
-                .push((*event.metadata().level(), line.0));
-        }
-    }
-
-    fn enter(&self, _: &tracing::span::Id) {}
-
-    fn exit(&self, _: &tracing::span::Id) {}
 }
 
 #[tokio::test]

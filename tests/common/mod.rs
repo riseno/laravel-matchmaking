@@ -12,9 +12,11 @@
 #![allow(dead_code, reason = "each test file uses some of these")]
 
 use std::collections::BTreeMap;
-use std::future::Future;
+use std::fmt::{self, Write};
+use std::future::{Future, IntoFuture};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use laravel::auth::{Authenticatable, RequestGuard, UserProvider};
 use laravel::db::{self, Json, col, values};
@@ -85,9 +87,44 @@ impl Cluster {
         &self.apps[0]
     }
 
-    /// Run `work` on instance `i`, as a request to that server would.
+    /// Run `work` on instance `i`, as a request to that server would: with the `organization`
+    /// feature, in [`ORGANIZATION`].
     pub async fn on<T>(&self, i: usize, work: impl AsyncFnOnce() -> T) -> T {
-        self.apps[i % self.apps.len()].scope(work).await
+        self.apps[i % self.apps.len()]
+            .scope(async || in_organization(work).await)
+            .await
+    }
+
+    /// Run `work` on instance `i` as `organization`, as a request for it would.
+    #[cfg(feature = "organization")]
+    pub async fn within<T>(
+        &self,
+        i: usize,
+        organization: &laravel_organization::Organization,
+        work: impl AsyncFnOnce() -> T,
+    ) -> T {
+        self.apps[i % self.apps.len()]
+            .scope(async || within(organization, work).await)
+            .await
+    }
+
+    /// A new organization `name` of the id `id` in the shared database, as a sign-up leaves it.
+    #[cfg(feature = "organization")]
+    pub async fn organization(&self, id: i64, name: &str) -> laravel_organization::Organization {
+        let made = organization(id, name);
+        self.app()
+            .scope(async || {
+                let now = laravel::now().timestamp();
+                db::table("organizations")
+                    .insert(values! {
+                        id: id, owner_id: 1, name: made.name.clone(), slug: made.slug.clone(), personal: false,
+                        settings: Json(json!({})), created_at: now, updated_at: now,
+                    })
+                    .await
+                    .unwrap();
+            })
+            .await;
+        made
     }
 
     /// Move every instance's clock to `time`, where it stands still.
@@ -111,7 +148,10 @@ impl Cluster {
             .map(|i| {
                 let app = self.apps[i % self.apps.len()].clone();
                 let job = work(i);
-                tokio::spawn(async move { app.scope(async || job.await).await })
+                tokio::spawn(async move {
+                    app.scope(async || in_organization(async || job.await).await)
+                        .await
+                })
             })
             .collect();
         let mut results = Vec::with_capacity(n);
@@ -126,7 +166,9 @@ impl Cluster {
     pub async fn warm(&self) {
         self.race(self.apps.len() * 4, |_| {
             Box::pin(async {
-                db::table("matchmaking_tickets").count().await.unwrap();
+                unscoped(db::table("matchmaking_tickets").count())
+                    .await
+                    .unwrap();
             })
         })
         .await;
@@ -141,13 +183,11 @@ impl Cluster {
         fakes
     }
 
-    /// How many rows `table` has where `column` is `value`.
+    /// How many rows `table` has where `column` is `value`, in every organization.
     pub async fn count(&self, table: &str, column: &str, value: &str) -> u64 {
         let (table, column, value) = (table.to_owned(), column.to_owned(), value.to_owned());
         self.on(0, async move || {
-            db::table(table)
-                .filter(db::col(column).eq(value))
-                .count()
+            unscoped(db::table(table).filter(db::col(column).eq(value)).count())
                 .await
                 .unwrap()
         })
@@ -158,9 +198,22 @@ impl Cluster {
 impl Drop for Cluster {
     fn drop(&mut self) {
         match &self.database {
+            // With laravel-organization's database for each organization, theirs are beside it.
             Database::File(file) => {
-                for suffix in ["", "-wal", "-shm"] {
-                    let _ = std::fs::remove_file(format!("{file}{suffix}"));
+                let path = std::path::Path::new(file);
+                let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+                let entries = path
+                    .parent()
+                    .and_then(|directory| directory.read_dir().ok());
+                let ours = [format!("{stem}.sqlite"), format!("{stem}_organization")];
+                for entry in entries.into_iter().flatten().flatten() {
+                    let name = entry.file_name();
+                    if ours
+                        .iter()
+                        .any(|ours| name.to_string_lossy().starts_with(ours))
+                    {
+                        let _ = std::fs::remove_file(entry.path());
+                    }
                 }
             }
             // A runtime of its own, as `Drop` can't await, connected to the server's own
@@ -168,14 +221,8 @@ impl Drop for Cluster {
             Database::Server(server, name) => {
                 let (server, name) = (server.clone(), name.clone());
                 let dropped = std::thread::spawn(move || {
-                    let (maintenance, sql) = if server.starts_with("postgres") {
-                        (
-                            "postgres",
-                            format!("DROP DATABASE IF EXISTS \"{name}\" WITH (FORCE)"),
-                        )
-                    } else {
-                        ("mysql", format!("DROP DATABASE IF EXISTS `{name}`"))
-                    };
+                    let postgres = server.starts_with("postgres");
+                    let maintenance = if postgres { "postgres" } else { "mysql" };
                     let app = Application::configure()
                         .for_testing(env!("CARGO_MANIFEST_DIR"))
                         .with_env("DATABASE_URL", format!("{server}/{maintenance}"))
@@ -184,11 +231,33 @@ impl Drop for Cluster {
                         .enable_all()
                         .build()
                         .expect("a runtime to drop the database");
+                    // Its organizations' databases too, `{name}_organization{id}`.
                     runtime.block_on(app.scope(async || {
-                        db::default_connection()?
-                            .query(db::AssertSqlSafe(sql))
-                            .statement()
-                            .await
+                        let connection = db::default_connection()?;
+                        let listed = if postgres {
+                            "SELECT datname::text AS name FROM pg_database WHERE datname LIKE $1"
+                        } else {
+                            "SELECT schema_name AS name FROM information_schema.schemata WHERE schema_name LIKE ?"
+                        };
+                        let mut names = vec![name.clone()];
+                        for row in connection
+                            .query(listed)
+                            .bind(format!("{name}_organization%"))
+                            .select()
+                            .await?
+                            .iter()
+                        {
+                            names.push(row.try_get("name")?);
+                        }
+                        for name in names {
+                            let sql = if postgres {
+                                format!("DROP DATABASE IF EXISTS \"{name}\" WITH (FORCE)")
+                            } else {
+                                format!("DROP DATABASE IF EXISTS `{name}`")
+                            };
+                            connection.query(db::AssertSqlSafe(sql)).statement().await?;
+                        }
+                        Ok::<_, laravel::Error>(())
                     }))
                 });
                 if let Ok(Err(error)) = dropped.join() {
@@ -234,8 +303,32 @@ fn new_database() -> (String, Database) {
 /// with it. Not a secret: the bytes 0 to 31.
 const APP_KEY: &str = "base64:AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
 
-/// An instance's settings, without the crate's provider.
+/// An instance's settings, without the crate's provider; with the `organization` feature, its
+/// requests in [`ORGANIZATION`], as an app's organization middleware would make them.
 pub fn application(url: &str) -> ApplicationBuilder {
+    let application = settings(url);
+    #[cfg(feature = "organization")]
+    let application = application.with_middleware(|middleware, _| {
+        middleware.append(in_tests_organization);
+    });
+    application
+}
+
+/// An instance's settings alone: with the `organization` feature, with laravel-organization's
+/// provider, and no organization current until a request or `execute` makes one.
+pub fn settings(url: &str) -> ApplicationBuilder {
+    let application = bare(url);
+    #[cfg(feature = "organization")]
+    let application = application
+        .with_env("ORGANIZATION_PROJECTS", "false")
+        .with_providers(|providers| {
+            providers.add(laravel_organization::OrganizationServiceProvider::<User>::new());
+        });
+    application
+}
+
+/// An instance's settings without a provider: the app key and the database.
+pub fn bare(url: &str) -> ApplicationBuilder {
     Application::configure()
         .for_testing(env!("CARGO_MANIFEST_DIR"))
         .with_envs([
@@ -243,6 +336,73 @@ pub fn application(url: &str) -> ApplicationBuilder {
             ("DATABASE_URL", url),
             ("DB_MAX_CONNECTIONS", "4"),
         ])
+}
+
+/// The organization the tests' work and requests run in with the `organization` feature, as an
+/// app's do, since every call fails with none current: `0` without the feature.
+pub const ORGANIZATION: i64 = if cfg!(feature = "organization") {
+    99
+} else {
+    0
+};
+
+/// Runs `work` in [`ORGANIZATION`], as a request behind laravel-organization's middleware does,
+/// with its guard on.
+#[cfg(feature = "organization")]
+pub async fn in_organization<T>(work: impl AsyncFnOnce() -> T) -> T {
+    within(&organization(ORGANIZATION, "Tests"), work).await
+}
+
+/// Runs `work` as `organization`, with its guard on, and on its database if it has one.
+#[cfg(feature = "organization")]
+pub async fn within<T>(
+    organization: &laravel_organization::Organization,
+    work: impl AsyncFnOnce() -> T,
+) -> T {
+    organization
+        .execute(|| async move { Ok(work().await) })
+        .await
+        .expect("work in the organization")
+}
+
+/// Runs `work`: without the `organization` feature there's no organization.
+#[cfg(not(feature = "organization"))]
+pub async fn in_organization<T>(work: impl AsyncFnOnce() -> T) -> T {
+    work().await
+}
+
+/// Runs `work` past laravel-organization's guard, when the app has it: the tests read and write
+/// the tables themselves, across organizations.
+pub async fn unscoped<F: IntoFuture>(work: F) -> F::Output {
+    #[cfg(feature = "organization")]
+    return laravel_organization::without_organization_scope(work).await;
+    #[cfg(not(feature = "organization"))]
+    work.await
+}
+
+/// An organization, as `Organization::find` would read it.
+#[cfg(feature = "organization")]
+pub fn organization(id: i64, name: &str) -> laravel_organization::Organization {
+    serde_json::from_value(json!({
+        "id": id, "owner_id": 1, "name": name, "slug": name.to_lowercase(), "personal": false,
+        "settings": {}, "deleted_at": null, "suspended_at": null,
+        "created_at": "2026-12-20T09:00:00Z", "updated_at": "2026-12-20T09:00:00Z",
+    }))
+    .unwrap()
+}
+
+#[cfg(feature = "organization")]
+impl laravel_organization::HasOrganizations for User {}
+
+/// Makes [`ORGANIZATION`] current for every request, as an app's organization middleware would.
+#[cfg(feature = "organization")]
+#[laravel::http::middleware]
+async fn in_tests_organization(
+    request: laravel::http::Request,
+    next: laravel::http::Next,
+) -> laravel::http::Response {
+    organization(ORGANIZATION, "Tests").make_current();
+    next.run(request).await
 }
 
 /// `n` instances on a new, migrated database, with [`queues`].
@@ -262,7 +422,7 @@ pub async fn cluster_of(n: usize, provider: MatchmakingServiceProvider) -> Clust
 }
 
 /// `n` instances on a new, migrated database, each made by `make` from the database's URL and
-/// the instance's number.
+/// the instance's number. With the `organization` feature, [`ORGANIZATION`] is in it.
 pub async fn cluster_with(n: usize, make: impl Fn(&str, usize) -> ApplicationBuilder) -> Cluster {
     let (url, database) = new_database();
     let apps: Vec<Application> = (0..n).map(|i| make(&url, i).create()).collect();
@@ -270,11 +430,14 @@ pub async fn cluster_with(n: usize, make: impl Fn(&str, usize) -> ApplicationBui
         .command("migrate:fresh --force")
         .await
         .assert_successful();
-    Cluster {
+    let cluster = Cluster {
         apps,
         url,
         database,
-    }
+    };
+    #[cfg(feature = "organization")]
+    cluster.organization(ORGANIZATION, "Tests").await;
+    cluster
 }
 
 /// The crate's error inside a `laravel::Error`, or a panic naming the error that isn't one.
@@ -374,6 +537,15 @@ pub fn signing_in(app: ApplicationBuilder) -> ApplicationBuilder {
     })
 }
 
+/// Player `player`'s broadcast channel, with the `organization` feature [`ORGANIZATION`]'s.
+pub fn channel(player: &str) -> String {
+    if cfg!(feature = "organization") {
+        format!("private-matchmaking.{ORGANIZATION}.{player}")
+    } else {
+        format!("private-matchmaking.{player}")
+    }
+}
+
 /// Puts `tickets` into a new `found` matchup of `queue` in `eu`, a team each, as the matcher's
 /// claim leaves them: `matched`, with the matchup, their team and `matched_at`.
 pub async fn matched(cluster: &Cluster, queue: &str, tickets: &[&Ticket]) -> Ulid {
@@ -388,33 +560,35 @@ pub async fn matched(cluster: &Cluster, queue: &str, tickets: &[&Ticket]) -> Uli
     cluster
         .on(0, async move || {
             let now = laravel::now().timestamp();
-            db::table("matchmaking_matchups")
-                .insert(values! {
-                    id: id,
-                    queue: queue,
-                    status: MatchupStatus::Found,
-                    region: "eu",
-                    teams: Json(json!(teams)),
-                    players: Json(players),
-                    tickets: Json(json!(ids)),
-                    properties: Json(json!({})),
-                    found_at: now,
-                    created_at: now,
-                    updated_at: now,
-                })
+            unscoped(db::table("matchmaking_matchups").insert(values! {
+                id: id,
+                organization_id: ORGANIZATION,
+                queue: queue,
+                status: MatchupStatus::Found,
+                region: "eu",
+                teams: Json(json!(teams)),
+                players: Json(players),
+                tickets: Json(json!(ids)),
+                properties: Json(json!({})),
+                found_at: now,
+                created_at: now,
+                updated_at: now,
+            }))
+            .await
+            .unwrap();
+            for (team, ticket) in (1_u32..).zip(ids) {
+                unscoped(
+                    db::table("matchmaking_tickets")
+                        .filter(col("ticket_id").eq(ticket))
+                        .update(values! {
+                            status: TicketStatus::Matched,
+                            matchup_id: id,
+                            team: team,
+                            matched_at: now,
+                        }),
+                )
                 .await
                 .unwrap();
-            for (team, ticket) in (1_u32..).zip(ids) {
-                db::table("matchmaking_tickets")
-                    .filter(col("ticket_id").eq(ticket))
-                    .update(values! {
-                        status: TicketStatus::Matched,
-                        matchup_id: id,
-                        team: team,
-                        matched_at: now,
-                    })
-                    .await
-                    .unwrap();
             }
         })
         .await;
@@ -431,25 +605,29 @@ pub async fn assigned(cluster: &Cluster, id: Ulid, connection: Value, seats: &[(
     cluster
         .on(0, async move || {
             let now = laravel::now().timestamp();
-            db::table("matchmaking_matchups")
-                .filter(col("id").eq(id))
-                .update(values! {
-                    status: MatchupStatus::Assigned,
-                    connection: Json(connection),
-                    seats: laravel::crypt::encrypt(&seats).unwrap(),
-                    assigned_at: now,
-                })
-                .await
-                .unwrap();
-            db::table("matchmaking_tickets")
-                .filter(col("matchup_id").eq(id))
-                .update(values! {
-                    status: TicketStatus::Assigned,
-                    queued: None::<bool>,
-                    ended_at: now,
-                })
-                .await
-                .unwrap();
+            unscoped(
+                db::table("matchmaking_matchups")
+                    .filter(col("id").eq(id))
+                    .update(values! {
+                        status: MatchupStatus::Assigned,
+                        connection: Json(connection),
+                        seats: laravel::crypt::encrypt(&seats).unwrap(),
+                        assigned_at: now,
+                    }),
+            )
+            .await
+            .unwrap();
+            unscoped(
+                db::table("matchmaking_tickets")
+                    .filter(col("matchup_id").eq(id))
+                    .update(values! {
+                        status: TicketStatus::Assigned,
+                        queued: None::<bool>,
+                        ended_at: now,
+                    }),
+            )
+            .await
+            .unwrap();
         })
         .await;
 }
@@ -461,4 +639,54 @@ pub async fn duel(cluster: &Cluster, id: u64) -> Ticket {
             Matchmaking::queue("duel").join(&user(id)).await.unwrap()
         })
         .await
+}
+
+/// The crate's log lines on this thread: each one's level and its message and fields.
+#[derive(Clone, Default)]
+pub struct Logs(pub Arc<Mutex<Vec<(tracing::Level, String)>>>);
+
+impl Logs {
+    pub fn at(&self, level: tracing::Level) -> Vec<String> {
+        let lines = self.0.lock().unwrap();
+        lines
+            .iter()
+            .filter(|(at, _)| *at == level)
+            .map(|(_, line)| line.clone())
+            .collect()
+    }
+}
+
+impl tracing::Subscriber for Logs {
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+    fn event(&self, event: &tracing::Event<'_>) {
+        struct Line(String);
+        impl tracing::field::Visit for Line {
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn fmt::Debug) {
+                let _ = write!(self.0, " {}={value:?}", field.name());
+            }
+        }
+        if event.metadata().target().starts_with("laravel_matchmaking") {
+            let mut line = Line(String::new());
+            event.record(&mut line);
+            self.0
+                .lock()
+                .unwrap()
+                .push((*event.metadata().level(), line.0));
+        }
+    }
+
+    fn enter(&self, _: &tracing::span::Id) {}
+
+    fn exit(&self, _: &tracing::span::Id) {}
 }

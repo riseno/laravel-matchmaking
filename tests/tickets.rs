@@ -5,7 +5,7 @@ mod common;
 
 use std::collections::BTreeSet;
 
-use common::{Cluster, User, cluster, error, user};
+use common::{Cluster, ORGANIZATION, User, cluster, error, unscoped, user};
 use laravel::db::{self, col, values};
 use laravel::str::Ulid;
 use laravel::time::Timestamp;
@@ -27,11 +27,13 @@ async fn open_rows(cluster: &Cluster, player: &str) -> u64 {
     let player = player.to_owned();
     cluster
         .on(0, async move || {
-            db::table("matchmaking_tickets")
-                .filter(col("player_id").eq(player) & col("queued").eq(true))
-                .count()
-                .await
-                .unwrap()
+            unscoped(
+                db::table("matchmaking_tickets")
+                    .filter(col("player_id").eq(player) & col("queued").eq(true))
+                    .count(),
+            )
+            .await
+            .unwrap()
         })
         .await
 }
@@ -41,11 +43,15 @@ async fn matched(cluster: &Cluster, ticket: &Ticket) -> Ulid {
     let (id, matchup) = (ticket.id, laravel::str::ulid());
     cluster
         .on(0, async move || {
-            db::table("matchmaking_tickets")
-                .filter(col("ticket_id").eq(id))
-                .update(values! { status: TicketStatus::Matched, matchup_id: matchup, team: 1 })
-                .await
-                .unwrap();
+            unscoped(
+                db::table("matchmaking_tickets")
+                    .filter(col("ticket_id").eq(id))
+                    .update(
+                        values! { status: TicketStatus::Matched, matchup_id: matchup, team: 1 },
+                    ),
+            )
+            .await
+            .unwrap();
         })
         .await;
     matchup
@@ -127,13 +133,13 @@ async fn a_party_is_one_ticket_with_a_row_for_each_player_and_their_mean_rating(
     cluster
         .on(0, async || {
             let now = laravel::now().timestamp();
-            db::table("matchmaking_ratings")
-                .insert(values! {
-                    organization_id: 0, queue: "ranked-2v2", player_id: "9", rating: 1600.0,
-                    deviation: 80.0, volatility: 0.06, games: 12, created_at: now, updated_at: now,
-                })
-                .await
-                .unwrap();
+            unscoped(db::table("matchmaking_ratings").insert(values! {
+                organization_id: ORGANIZATION, queue: "ranked-2v2", player_id: "9",
+                rating: 1600.0, deviation: 80.0, volatility: 0.06, games: 12, created_at: now,
+                updated_at: now,
+            }))
+            .await
+            .unwrap();
         })
         .await;
     let ticket = cluster.on(0, async || ranked(&[9, 7]).await.unwrap()).await;
@@ -147,12 +153,14 @@ async fn a_party_is_one_ticket_with_a_row_for_each_player_and_their_mean_rating(
     );
     let ratings: Vec<(String, f64)> = cluster
         .on(0, async || {
-            db::table("matchmaking_tickets")
-                .order_by(col("player_id").asc())
-                .select(("player_id", "player_rating"))
-                .get()
-                .await
-                .unwrap()
+            unscoped(
+                db::table("matchmaking_tickets")
+                    .order_by(col("player_id").asc())
+                    .select(("player_id", "player_rating"))
+                    .get(),
+            )
+            .await
+            .unwrap()
         })
         .await;
     assert_eq!(

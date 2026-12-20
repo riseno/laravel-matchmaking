@@ -65,11 +65,13 @@ in [the API sketch](docs/api-sketch.md).
 - [Join a queue](#join-a-queue)
 - [Find matchups](#find-matchups)
 - [Hand a matchup off](#hand-a-matchup-off)
+- [Play on laravel-game-server](#play-on-laravel-game-server)
 - [Follow a ticket](#follow-a-ticket)
 - [Record a result](#record-a-result)
 - [When a call is refused](#when-a-call-is-refused)
 - [Keep the tables small](#keep-the-tables-small)
 - [Test your app](#test-your-app)
+- [Organizations](#organizations)
 - [Many app servers at once](#many-app-servers-at-once)
 - [Testing the crate](#testing-the-crate)
 
@@ -77,7 +79,7 @@ in [the API sketch](docs/api-sketch.md).
 
 ```toml
 [dependencies]
-laravel-matchmaking = "0.1"
+laravel-matchmaking = "0.1"                 # features: game-server, organization
 ```
 
 ```rust,no_run
@@ -222,6 +224,50 @@ matchup, so key what it does by `matchup.id`.
 A queue may gain or lose its hand-off from one deploy to the next: a matchup found without one
 stays final, and players matched for a hand-off the queue no longer has go back to searching, at
 the front, as soon as one of them joins again.
+
+## Play on laravel-game-server
+
+With the `game-server` feature, `GameServerHandOff` gets each matchup a match from
+[laravel-game-server](https://crates.io/crates/laravel-game-server), and the match's end comes
+back: its result rates the players, and an abandoned match hands them back.
+
+```rust,no_run
+# #[cfg(feature = "game-server")] fn main() {
+# use laravel::Application;
+use laravel_game_server::{Fleet, GameServerServiceProvider};
+use laravel_matchmaking::prelude::*;
+
+# Application::configure().with_providers(|providers| {
+providers.add(GameServerServiceProvider::new().fleet(Fleet::define("eu-ranked").region("eu")));
+providers.add(MatchmakingServiceProvider::new().queue(
+    Queue::define("ranked-2v2")
+        .teams(2, 2)
+        .hand_off(GameServerHandOff::new().region("eu").fleet("eu-ranked")),  // .label(k, v) too
+));
+# });
+# }
+# #[cfg(not(feature = "game-server"))] fn main() {}
+```
+
+- **The allocation** is in the matchup's region, the first its tickets share, or the hand-off's
+  `region` when they named none; on its `fleet` and `label`s if it has them; with the teams `1`,
+  `2`, .. and `matchup.properties` as the session. Its allocation key is `matchup.id`, so a
+  hand-off called again for one matchup gets the same match.
+- **The players**: the matchup's `connection` is the allocation, `match_id`, `server_id`,
+  `fleet`, `region`, `address`, `ports` and `join_tokens_expire_at`, without the join tokens; each
+  player's seat is their own `Seat`, `match_id`, `player`, `address`, `ports`, `token` and
+  `expires_at`, which the ticket route shows that player alone, with `Cache-Control: no-store`.
+  The match server checks the token with the client crate's `verify_join`.
+- **No server ready** is routine: like any hand-off error it's kept in `last_error`, logged at
+  `debug` and tried again each run until the queue's `hand_off_timeout`.
+- **The result**, `MatchCompleted`, records the players' ratings in the matchup's queue, keyed by
+  the match's id, so a second delivery changes nothing. A team's place is its best player's.
+- **An abandoned match**, `MatchAbandoned` (its server stopped beating or shut down before its
+  result), fails the matchup, and each ticket goes back to searching at the front, keeping its wait
+  and its TTL, with `hand_off_failed`; a ticket past its TTL, or of a player who queued again since,
+  expires with `hand_off_failed`. Each step is conditional, so a second delivery finishes what the
+  first left.
+- A match that no `GameServerHandOff` placed, as one the app allocates itself, is the app's alone.
 
 ## Follow a ticket
 
@@ -396,6 +442,89 @@ A failed assertion says where the ticket is: `player "1" isn't searching in queu
 latest ticket, 01.., is matched, in matchup 01.. on team 1`. Move the test's clock to see a rating
 window widen or a TTL run out.
 
+## Organizations
+
+With the `organization` feature, each [laravel-organization](https://crates.io/crates/laravel-organization)
+organization has its own queues: tickets, matchups, ratings, result keys, leases and events carry
+its `organization_id`, every index starts with it, and one player id is a different player in each
+organization, with their own open ticket and rating.
+
+- **It fails closed**: every call runs in the current organization, and with none current, as on
+  a route without laravel-organization's middleware, it's `Config` (a `500`) naming the call, not
+  every organization's. A route takes `IdentifyOrganization`, or `IdentifyOrganization::guests()`
+  before sign-in, and a command or job `organization.execute(..)`.
+- **The guard**: `Matchup` and `PlayerRating` are `#[belongs_to_organization]`, so laravel-organization
+  refuses an app's own query of them that names no organization.
+- **The matcher** runs each organization that isn't trashed or suspended as that organization:
+  its hand-off, its listeners and their queries see it current, and its failure doesn't stop the
+  others. A suspended organization's tickets wait, neither matched nor expired, until it's back.
+  `matchmaking:prune` prunes every organization's.
+- **The route and the channel** take the organization's middleware. The channel is
+  `private-matchmaking.{organization}.{player}`, with the organization's id, and
+  `Matchmaking::channels` authorises it only while that organization is current, so the app routes
+  its channels behind `IdentifyOrganization` rather than with `routing.channels(..)`:
+
+```rust,no_run
+# #[cfg(feature = "organization")] fn main() {
+# use laravel::Application;
+# use laravel::auth::{Authenticatable, RememberToken};
+# use laravel::hash::PasswordHash;
+# use laravel::model::model;
+# #[model]
+# #[derive(Authenticatable)]
+# pub struct User { pub id: u64, pub email: String, #[serde(skip)] pub password: PasswordHash, #[serde(skip)] pub remember_token: Option<RememberToken> }
+# impl Matchable for User {}
+use laravel::broadcast::Channels;
+use laravel_matchmaking::prelude::*;
+use laravel_organization::IdentifyOrganization;
+
+# Application::configure().with_providers(|providers| {
+providers.add(
+    MatchmakingServiceProvider::new()
+        .queue(Queue::define("duel").teams(2, 1))
+        .routes::<User>()
+        .middleware(IdentifyOrganization)
+        .broadcast(),
+);
+# }).with_routing(|routing, _| {
+routing.web(|routes| {                                          // POST /broadcasting/auth
+    let mut channels = Channels::default();
+    Matchmaking::channels::<User>(&mut channels);
+    routes.post("/broadcasting/auth", channels).middleware(IdentifyOrganization);
+});
+# });
+# }
+# #[cfg(not(feature = "organization"))] fn main() {}
+```
+
+**A database for each organization**: with laravel-organization's `DatabasePerOrganization`, each
+organization's tables are in its own database, so add the crate's migrations to theirs. The
+provider migrates the central database with them too, where they stay empty.
+
+```rust,no_run
+# #[cfg(feature = "organization")] fn main() {
+# use laravel::auth::{Authenticatable, RememberToken};
+# use laravel::hash::PasswordHash;
+# use laravel::model::model;
+# #[model]
+# #[derive(Authenticatable)]
+# pub struct User { pub id: i64, pub email: String, #[serde(skip)] pub password: PasswordHash, #[serde(skip)] pub remember_token: Option<RememberToken> }
+# impl laravel_organization::HasOrganizations for User {}
+use laravel_organization::{DatabasePerOrganization, OrganizationServiceProvider};
+
+let organizations = OrganizationServiceProvider::<User>::new().isolation(
+    DatabasePerOrganization::new().migrations(laravel_matchmaking::migrations()), // and yours
+);
+# }
+# #[cfg(not(feature = "organization"))] fn main() {}
+```
+
+The matcher then runs every organization that isn't trashed or suspended, on every server, each
+in its own database. laravel-game-server keeps its tables in the central database, where
+`GameServerHandOff` allocates; a fleet key, which laravel-game-server 0.1 writes in the current
+organization's database, is issued there with
+`central(|| without_organization_scope(FleetKey::issue("eu-ranked")))` inside the organization.
+
 ## Many app servers at once
 
 Every write is one conditional statement, or rows a unique index admits once, in a transaction:
@@ -412,10 +541,12 @@ early. The tests race several apps as servers on SQLite, PostgreSQL 16 and MySQL
 
 ```text
 cargo test --features laravel/database-sqlite
-TEST_DATABASE_URL=postgres://postgres:password@127.0.0.1:5432/matchmaking cargo test --features laravel/database-postgres --lib --tests
-TEST_DATABASE_URL=mysql://root:password@127.0.0.1:3306/matchmaking cargo test --features laravel/database-mysql --lib --tests
+cargo test --all-features --features laravel/database-sqlite
+TEST_DATABASE_URL=postgres://postgres:password@127.0.0.1:5432/matchmaking cargo test --all-features --features laravel/database-postgres --lib --tests
+TEST_DATABASE_URL=mysql://root:password@127.0.0.1:3306/matchmaking cargo test --all-features --features laravel/database-mysql --lib --tests
 ```
 
-Each test makes a database of its own, which the server's user needs permission to do.
+Each test makes a database of its own, and with a database for each organization one for each of
+its organizations, which the server's user needs permission to do.
 
 MIT licensed.

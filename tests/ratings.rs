@@ -3,7 +3,7 @@
 
 mod common;
 
-use common::{Cluster, User, cluster, cluster_of, error, queues, user};
+use common::{Cluster, ORGANIZATION, User, cluster, cluster_of, error, queues, unscoped, user};
 use laravel::db::{self, values};
 use laravel::time::Timestamp;
 use laravel_matchmaking::prelude::*;
@@ -52,14 +52,13 @@ async fn seed(cluster: &Cluster, queue: &str, ratings: &[(u64, f64, f64, f64)]) 
         .on(0, async move || {
             let now = laravel::now().timestamp();
             for (player, rating, deviation, volatility) in ratings {
-                db::table("matchmaking_ratings")
-                    .insert(values! {
-                        organization_id: 0, queue: queue.as_str(), player_id: player.to_string(),
-                        rating: rating, deviation: deviation, volatility: volatility, games: 3,
-                        created_at: now, updated_at: now,
-                    })
-                    .await
-                    .unwrap();
+                unscoped(db::table("matchmaking_ratings").insert(values! {
+                    organization_id: ORGANIZATION, queue: queue.as_str(),
+                    player_id: player.to_string(), rating: rating, deviation: deviation,
+                    volatility: volatility, games: 3, created_at: now, updated_at: now,
+                }))
+                .await
+                .unwrap();
             }
         })
         .await;
@@ -68,7 +67,9 @@ async fn seed(cluster: &Cluster, queue: &str, ratings: &[(u64, f64, f64, f64)]) 
 /// How many rows `table` has.
 async fn rows(cluster: &Cluster, table: &'static str) -> u64 {
     cluster
-        .on(0, async || db::table(table).count().await.unwrap())
+        .on(0, async || {
+            unscoped(db::table(table).count()).await.unwrap()
+        })
         .await
 }
 
@@ -104,7 +105,7 @@ async fn a_player_with_no_result_has_the_start_of_the_queues_system_not_saved() 
             glicko2.queue.as_str(),
             glicko2.player_id.as_str()
         ),
-        (0, "duel", "7")
+        (ORGANIZATION, "duel", "7")
     );
     assert_eq!((glicko2.created_at, glicko2.updated_at), (at, at));
     let elo = rating_of(&cluster, 1, 7, "ladder").await;

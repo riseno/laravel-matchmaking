@@ -147,10 +147,11 @@ pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
         })
         .await?;
     // Each matchup's events, `found` and `assigned`, written in the transaction that made the
-    // change and published after it, at least once.
+    // change and published after it, at least once, by each organization's run.
     tx.schema()
         .create("matchmaking_outbox", |table| {
             table.id();
+            table.big_integer("organization_id").default(0);
             table.ulid("matchup_id");
             table.string("event").length(16);
             table.big_integer("attempts").default(0);
@@ -161,6 +162,9 @@ pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
             table
                 .unique(["matchup_id", "event"])
                 .name("matchmaking_outbox_unique");
+            table
+                .index(["organization_id", "published_at", "id"])
+                .name("matchmaking_outbox_due_index");
             table
                 .index(["published_at", "id"])
                 .name("matchmaking_outbox_publish_index");

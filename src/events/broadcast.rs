@@ -76,7 +76,7 @@ async fn changed(organization_id: i64, tickets: &[Ulid], matchup: Option<&Matchu
         };
         let shown = ticket.shown(matchup, None);
         for player in &ticket.players {
-            let sent = broadcast::private(format!("matchmaking.{player}"))
+            let sent = broadcast::private(channel(organization_id, player))
                 .send(
                     "TicketUpdated",
                     json!({ "player": player, "ticket": shown }),
@@ -86,6 +86,16 @@ async fn changed(organization_id: i64, tickets: &[Ulid], matchup: Option<&Matchu
                 tracing::warn!(ticket = %ticket.id, player, "couldn't broadcast the ticket: {error}");
             }
         }
+    }
+}
+
+/// `player`'s channel: `matchmaking.{player}`, or with the `organization` feature
+/// `matchmaking.{organization}.{player}`, as two organizations' players may share an id.
+fn channel(organization_id: i64, player: &str) -> String {
+    if cfg!(feature = "organization") {
+        format!("matchmaking.{organization_id}.{player}")
+    } else {
+        format!("matchmaking.{player}")
     }
 }
 
@@ -115,17 +125,38 @@ impl Matchmaking {
     /// A client listens for `TicketUpdated`, whose payload is `{"player": .., "ticket": ..}`, the
     /// ticket as the route answers it without the seat: once it's `assigned`, the client reads
     /// its seat from the route.
+    ///
+    /// With the `organization` feature the channel is
+    /// `private-matchmaking.{organization}.{player}`, the organization's id, and only while that
+    /// organization is current: route the channels behind laravel-organization's
+    /// `IdentifyOrganization`, as
+    /// `route.post("/broadcasting/auth", channels).middleware(IdentifyOrganization)`.
     pub fn channels<U: Matchable + Authenticatable>(channel: &mut Channels) {
+        #[cfg(not(feature = "organization"))]
         channel.private("matchmaking.{player}", own_channel::<U>);
+        #[cfg(feature = "organization")]
+        channel.private("matchmaking.{organization}.{player}", own_channel::<U>);
     }
 }
 
 /// Whether the signed-in player is `{player}`.
+#[cfg(not(feature = "organization"))]
 async fn own_channel<U: Matchable + Authenticatable>(
     Params(player): Params<String>,
     Authenticated(user): Authenticated<U>,
 ) -> bool {
     player_id(&user) == player
+}
+
+/// Whether the signed-in player is `{player}`, in the current organization, `{organization}`.
+#[cfg(feature = "organization")]
+async fn own_channel<U: Matchable + Authenticatable>(
+    Params((organization, player)): Params<(String, String)>,
+    Authenticated(user): Authenticated<U>,
+) -> bool {
+    player_id(&user) == player
+        && crate::integrations::organization::current_organization("Matchmaking::channels")
+            .is_ok_and(|current| current.to_string() == organization)
 }
 
 #[cfg(test)]
@@ -134,7 +165,7 @@ mod tests {
     use serde_json::Value;
 
     use super::*;
-    use crate::common::{cluster_of, queues, user};
+    use crate::common::{ORGANIZATION, cluster_of, queues, user};
     use crate::models::ticket::expire;
 
     #[tokio::test]
@@ -151,18 +182,23 @@ mod tests {
             let sent = cluster
                 .on(0, async || {
                     let fake = broadcast::fake();
-                    expire(0, "duel", None, laravel::now().timestamp())
+                    expire(ORGANIZATION, "duel", None, laravel::now().timestamp())
                         .await
                         .unwrap();
-                    expire(0, "duel", Some(ticket.id), laravel::now().timestamp())
-                        .await
-                        .unwrap();
+                    expire(
+                        ORGANIZATION,
+                        "duel",
+                        Some(ticket.id),
+                        laravel::now().timestamp(),
+                    )
+                    .await
+                    .unwrap();
                     fake.broadcast_named("TicketUpdated")
                 })
                 .await;
             assert_eq!(sent.len(), sends);
             if let Some(sent) = sent.first() {
-                assert_eq!(sent.channels, ["private-matchmaking.7"]);
+                assert_eq!(sent.channels, [crate::common::channel("7")]);
                 let ticket = &sent.payload["ticket"];
                 assert_eq!(
                     (&ticket["status"], &ticket["reason"], &ticket["matchup"]),

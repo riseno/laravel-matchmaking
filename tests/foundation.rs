@@ -2,7 +2,7 @@
 
 mod common;
 
-use common::{application, cluster, cluster_with, queues, user};
+use common::{application, cluster, cluster_with, queues, unscoped, user};
 use laravel::db;
 use laravel::testing::prelude::*;
 use laravel_matchmaking::prelude::*;
@@ -19,7 +19,7 @@ async fn the_migrations_make_every_table_of_the_pass() {
         "matchmaking_outbox",
     ] {
         let rows = cluster
-            .on(0, async || db::table(table).count().await)
+            .on(0, async || unscoped(db::table(table).count()).await)
             .await
             .unwrap_or_else(|error| panic!("{table}: {error}"));
         assert_eq!(rows, 0, "{table}");

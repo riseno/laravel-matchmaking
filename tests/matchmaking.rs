@@ -5,7 +5,10 @@
 
 mod common;
 
-use common::{Busy, Cluster, Seats, Tokens, User, application, cluster_with, signing_in, user};
+use common::{
+    Busy, Cluster, Seats, Tokens, User, application, channel, cluster_with, signing_in, unscoped,
+    user,
+};
 use laravel::broadcast::{self, BroadcastFake};
 use laravel::testing::prelude::*;
 use laravel::time::ToSpan;
@@ -74,7 +77,7 @@ fn updates(fake: &BroadcastFake) -> Vec<(String, Value, Value)> {
         .into_iter()
         .map(|sent| {
             let player = sent.payload["player"].as_str().unwrap().to_owned();
-            assert_eq!(sent.channels, [format!("private-matchmaking.{player}")]);
+            assert_eq!(sent.channels, [channel(&player)]);
             let ticket = &sent.payload["ticket"];
             (player, ticket["status"].clone(), ticket["reason"].clone())
         })
@@ -295,7 +298,9 @@ async fn players_and_a_party_are_matched_as_they_wait_placed_told_rated_and_prun
             "Pruned 5 ticket rows, 1 matchup, 2 published events and 2 result keys older than 7 days.",
         );
     let matchups = cluster
-        .on(0, async || Matchup::query().count().await.unwrap())
+        .on(0, async || {
+            unscoped(Matchup::query().count()).await.unwrap()
+        })
         .await;
     assert_eq!(matchups, 0);
     assert_eq!(rating(&cluster, 2).await.games, 1, "ratings stay");

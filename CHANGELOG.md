@@ -34,5 +34,15 @@ The first release, on Laravel Rust 0.4.
   compare exactly on MySQL too; the ticket route answers `Cache-Control: no-store` and shows teams
   without their ratings; a queue whose run fails doesn't stop the others; a queue may gain or lose
   its hand-off between deploys.
+- **The `game-server` feature**: `GameServerHandOff` allocates each matchup a match on
+  laravel-game-server 0.1, keyed by `matchup.id`, with each player's `Seat` as their seat;
+  `NoServerReady` is the routine retry. `MatchCompleted` records the players' ratings once per
+  match, and `MatchAbandoned` puts the tickets back at the front while their TTL lasts, or expires
+  them with `hand_off_failed`.
+- **The `organization` feature**: everything per laravel-organization 0.3 organization, behind its
+  guard, failing closed (`Config`) with none current; the channel is
+  `private-matchmaking.{organization}.{player}`; the matcher runs each organization that isn't
+  trashed or suspended as itself; `migrations()` for `DatabasePerOrganization`.
 - **Testing**: `testing::run_matcher`, `assert_queued`, `assert_matched`, `assert_not_queued`.
-- Tested with several apps as servers on SQLite, PostgreSQL 16 and MySQL 8.4.
+- Tested with several apps as servers on SQLite, PostgreSQL 16 and MySQL 8.4, with a real match
+  server against a real app over HTTP.

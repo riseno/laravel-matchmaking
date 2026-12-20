@@ -5,8 +5,8 @@
 mod common;
 
 use common::{
-    Busy, Cluster, Tokens, User, application, cluster, cluster_with, duel, matched, queues,
-    signing_in, user,
+    Busy, Cluster, ORGANIZATION, Tokens, User, application, cluster, cluster_with, duel, matched,
+    queues, signing_in, unscoped, user,
 };
 use laravel::db::{self, col, values};
 use laravel::model::model;
@@ -64,9 +64,7 @@ async fn players_matched_for_a_hand_off_the_queue_no_longer_has_can_queue_again(
     let pruned = find(&cluster, three.id).await.matchup_id.unwrap();
     cluster
         .on(0, async || {
-            Matchup::query()
-                .filter(Matchup::id.eq(pruned))
-                .delete()
+            unscoped(Matchup::query().filter(Matchup::id.eq(pruned)).delete())
                 .await
                 .unwrap();
         })
@@ -91,8 +89,7 @@ async fn players_matched_for_a_hand_off_the_queue_no_longer_has_can_queue_again(
     );
     let failed = cluster
         .on(0, async || {
-            Matchup::query()
-                .find(matchup)
+            unscoped(Matchup::query().find(matchup))
                 .await
                 .unwrap()
                 .unwrap()
@@ -133,13 +130,19 @@ async fn a_queue_given_a_hand_off_never_reopens_a_ticket_whose_matchup_was_final
     cluster.on(0, async || testing::run_matcher().await).await;
     let (old, statuses) = cluster
         .on(0, async || {
-            let old = Matchup::query().find(first).await.unwrap().unwrap().status;
-            let statuses: Vec<String> = db::table("matchmaking_tickets")
-                .filter(col("player_id").eq("2"))
-                .order_by(col("id").asc())
-                .pluck("status")
+            let old = unscoped(Matchup::query().find(first))
                 .await
-                .unwrap();
+                .unwrap()
+                .unwrap()
+                .status;
+            let statuses: Vec<String> = unscoped(
+                db::table("matchmaking_tickets")
+                    .filter(col("player_id").eq("2"))
+                    .order_by(col("id").asc())
+                    .pluck("status"),
+            )
+            .await
+            .unwrap();
             (old, statuses)
         })
         .await;
@@ -150,7 +153,7 @@ async fn a_queue_given_a_hand_off_never_reopens_a_ticket_whose_matchup_was_final
         "the old ticket stays closed"
     );
     for matchup in cluster
-        .on(0, async || Matchup::query().get().await.unwrap())
+        .on(0, async || unscoped(Matchup::query().get()).await.unwrap())
         .await
     {
         let mut players = matchup.players.0.clone();
@@ -168,17 +171,16 @@ async fn a_queue_whose_run_fails_doesnt_keep_the_other_queues_from_theirs() {
     cluster
         .on(0, async || {
             let now = laravel::now().timestamp();
-            db::table("matchmaking_tickets")
-                .insert(values! {
-                    ticket_id: laravel::str::ulid(), organization_id: 0, queue: "brawl",
-                    player_id: "1", queued: true, status: TicketStatus::Searching,
-                    reason: "unreadable", size: 1, player_rating: 1500.0, rating: 1500.0,
-                    regions: db::Json(Vec::<String>::new()),
-                    properties: db::Json(json!({ "maps": ["dust"] })),
-                    expires_at: now + 60.seconds(), created_at: now, updated_at: now,
-                })
-                .await
-                .unwrap();
+            unscoped(db::table("matchmaking_tickets").insert(values! {
+                ticket_id: laravel::str::ulid(), organization_id: ORGANIZATION, queue: "brawl",
+                player_id: "1", queued: true, status: TicketStatus::Searching,
+                reason: "unreadable", size: 1, player_rating: 1500.0, rating: 1500.0,
+                regions: db::Json(Vec::<String>::new()),
+                properties: db::Json(json!({ "maps": ["dust"] })),
+                expires_at: now + 60.seconds(), created_at: now, updated_at: now,
+            }))
+            .await
+            .unwrap();
         })
         .await;
     let (a, _) = (duel(&cluster, 2).await, duel(&cluster, 3).await);

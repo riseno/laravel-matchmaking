@@ -5,7 +5,7 @@ mod common;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use common::{Cluster, application, cluster, cluster_with, duel, matched, queues};
+use common::{Cluster, application, cluster, cluster_with, duel, matched, queues, unscoped};
 use laravel::db::{self, Values, values};
 use laravel::testing::prelude::*;
 use laravel::time::Timestamp;
@@ -28,7 +28,9 @@ async fn insert(cluster: &Cluster, table: &'static str, rows: Vec<Values>) {
     cluster
         .on(0, async move || {
             for rows in rows.chunks(500) {
-                db::table(table).insert(rows.to_vec()).await.unwrap();
+                unscoped(db::table(table).insert(rows.to_vec()))
+                    .await
+                    .unwrap();
             }
         })
         .await;

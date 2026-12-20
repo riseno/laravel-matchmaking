@@ -85,6 +85,10 @@ impl TicketReason {
 
 /// One player's row of a ticket. A ticket's rows share its `ticket_id` and move together: every
 /// change of status is one conditional `UPDATE` of all of them.
+#[cfg_attr(
+    feature = "organization",
+    laravel_organization::belongs_to_organization
+)]
 #[model(table = "matchmaking_tickets")]
 #[derive(Deserialize, PartialEq)]
 pub(crate) struct TicketRow {
@@ -137,7 +141,7 @@ pub(crate) struct TicketRow {
 #[non_exhaustive]
 pub struct Ticket {
     pub id: Ulid,
-    /// The organization it belongs to: `0` until the `organization` feature.
+    /// The organization it belongs to: `0` without the `organization` feature.
     pub organization_id: i64,
     pub queue: String,
     pub status: TicketStatus,
@@ -196,7 +200,7 @@ impl Ticket {
     ///
     /// # Errors
     ///
-    /// The database's.
+    /// [`Error::Config`] with the `organization` feature and no organization current.
     pub async fn find(id: Ulid) -> laravel::Result<Option<Self>> {
         let organization_id = current_organization("Ticket::find(..)")?;
         let rows = TicketRow::query()
@@ -226,15 +230,16 @@ impl Ticket {
     /// # Errors
     ///
     /// [`Error::AlreadyMatched`] while it's `matched` or `assigned`; [`Error::UnknownTicket`] when
-    /// it's gone.
+    /// it's gone; [`Error::Config`] with the `organization` feature and no organization current.
     pub async fn cancel(&self) -> laravel::Result<Self> {
+        let organization_id = current_organization("ticket.cancel()")?;
         // A matched ticket whose hand-off failed goes back to searching: it's cancelled then.
         for _ in 0..3 {
             let now = laravel::now().timestamp();
             TicketRow::query()
                 .filter(
                     TicketRow::ticket_id.eq(self.id)
-                        & TicketRow::organization_id.eq(self.organization_id)
+                        & TicketRow::organization_id.eq(organization_id)
                         & TicketRow::status.eq(TicketStatus::Searching),
                 )
                 .update_values(values! {
@@ -278,13 +283,14 @@ impl Ticket {
     ///
     /// # Errors
     ///
-    /// The database's.
+    /// [`Error::Config`] with the `organization` feature and no organization current.
     pub async fn matchup(&self) -> laravel::Result<Option<Matchup>> {
+        let organization_id = current_organization("ticket.matchup()")?;
         let Some(id) = self.matchup_id else {
             return Ok(None);
         };
         Matchup::query()
-            .filter(Matchup::id.eq(id) & Matchup::organization_id.eq(self.organization_id))
+            .filter(Matchup::id.eq(id) & Matchup::organization_id.eq(organization_id))
             .first()
             .await
     }
@@ -377,7 +383,7 @@ mod tests {
     use laravel::db;
 
     use super::*;
-    use crate::common::{Busy, Cluster, cluster, cluster_of, error, user};
+    use crate::common::{Busy, Cluster, ORGANIZATION, cluster, cluster_of, error, unscoped, user};
     use crate::models::join::ATTEMPTS;
     use crate::{Matchmaking, MatchmakingError, MatchmakingServiceProvider, Party, Queue};
 
@@ -386,7 +392,7 @@ mod tests {
     async fn claimed(teams: &[Vec<Ulid>], rows: u64, closes: bool) -> bool {
         let matchup = laravel::str::ulid();
         let result = db::transaction_with_attempts(ATTEMPTS, async |_| {
-            if claim(0, teams, rows, matchup, closes).await? {
+            if claim(ORGANIZATION, teams, rows, matchup, closes).await? {
                 Ok(())
             } else {
                 Err(laravel::Error::msg("the claim fell short"))
@@ -563,17 +569,21 @@ mod tests {
         let young = duel(&cluster, 3).await;
         cluster
             .on(0, async || {
-                TicketRow::query()
-                    .filter(TicketRow::ticket_id.eq(failed.id))
-                    .update_values(values! { reason: TicketReason::HandOffFailed })
-                    .await
-                    .unwrap();
+                unscoped(
+                    TicketRow::query()
+                        .filter(TicketRow::ticket_id.eq(failed.id))
+                        .update_values(values! { reason: TicketReason::HandOffFailed }),
+                )
+                .await
+                .unwrap();
             })
             .await;
         cluster.travel_to("2026-12-20T09:01:00Z");
         let now: Timestamp = "2026-12-20T09:01:00Z".parse().unwrap();
         let expired = cluster
-            .on(0, async || expire(0, "duel", None, now).await.unwrap())
+            .on(0, async || {
+                expire(ORGANIZATION, "duel", None, now).await.unwrap()
+            })
             .await;
         assert_eq!(expired, 2, "exactly at their TTL");
         let find = |id: Ulid| async move { Ticket::find(id).await.unwrap().unwrap() };
@@ -599,7 +609,9 @@ mod tests {
         assert_eq!(young.status, TicketStatus::Searching);
         assert_eq!(
             cluster
-                .on(0, async || expire(0, "duel", None, now).await.unwrap())
+                .on(0, async || expire(ORGANIZATION, "duel", None, now)
+                    .await
+                    .unwrap())
                 .await,
             0
         );

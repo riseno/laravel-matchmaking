@@ -10,7 +10,7 @@ use laravel::str::Ulid;
 use laravel::time::Timestamp;
 use serde_json::{Map, Value};
 
-use crate::integrations::organization::current_organization;
+use crate::integrations::organization::{current_organization, unscoped};
 use crate::models::matcher::fail;
 use crate::models::player::player_id;
 use crate::models::queue::{Queue, Queues, is_name};
@@ -86,7 +86,7 @@ impl Matchmaking {
     /// Awaiting it is [`Error::AlreadyQueued`] when one of the players has an open ticket in the
     /// queue, naming it, and nothing is written; [`Error::UnknownQueue`] for a queue that isn't
     /// defined; [`Error::Invalid`] for a party or a property the queue can't take, saying what to
-    /// fix.
+    /// fix; [`Error::Config`] with the `organization` feature and no organization current.
     pub fn join(&self, who: impl Into<Party>) -> PendingJoin {
         PendingJoin {
             queue: self.queue.clone(),
@@ -110,7 +110,8 @@ impl Matchmaking {
     ///
     /// # Errors
     ///
-    /// [`Error::UnknownQueue`] for a queue that isn't defined.
+    /// [`Error::UnknownQueue`] for a queue that isn't defined; [`Error::Config`] with the
+    /// `organization` feature and no organization current.
     pub async fn ticket_of<M: Matchable>(&self, player: &M) -> laravel::Result<Option<Ticket>> {
         Queues::current().await?.get(&self.queue)?;
         let organization_id = current_organization("Matchmaking::queue(..).ticket_of(..)")?;
@@ -545,7 +546,7 @@ impl Joining<'_> {
                 created_at: self.now,
                 updated_at: self.now,
             };
-            while tickets.insert_or_ignore(row.clone()).await? == 0 {
+            while unscoped(tickets.insert_or_ignore(row.clone())).await? == 0 {
                 let open = TicketRow::query()
                     .filter(
                         TicketRow::organization_id.eq(self.organization_id)

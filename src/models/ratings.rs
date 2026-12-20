@@ -16,7 +16,7 @@ use skillratings::weng_lin::{WengLinRating, weng_lin_multi_team};
 use skillratings::{MultiTeamOutcome, Outcomes};
 
 use super::rating_system::{RatingSystem, System};
-use crate::integrations::organization::current_organization;
+use crate::integrations::organization::{current_organization, unscoped};
 use crate::models::join::ATTEMPTS;
 use crate::models::player::player_id;
 use crate::models::queue::{MOST_PLAYERS, Queue, Queues};
@@ -56,7 +56,9 @@ impl Ratings {
     ///
     /// # Errors
     ///
-    /// [`Error::UnknownQueue`](crate::Error::UnknownQueue) for a queue that isn't defined.
+    /// [`Error::UnknownQueue`](crate::Error::UnknownQueue) for a queue that isn't defined;
+    /// [`Error::Config`](crate::Error::Config) with the `organization` feature and no organization
+    /// current.
     pub async fn of<M: Matchable>(player: &M, queue: &str) -> laravel::Result<PlayerRating> {
         let queue = Queues::current().await?.get(queue)?;
         let organization_id = current_organization("Ratings::of(..)")?;
@@ -80,7 +82,8 @@ impl Ratings {
     /// saying what to fix: no players, a team of none, one team, a player twice, more than 100
     /// players, a place of 0, or a key that's empty, over 128 characters or has a control
     /// character. It's [`Error::UnknownQueue`](crate::Error::UnknownQueue) for a queue that isn't
-    /// defined.
+    /// defined, and [`Error::Config`](crate::Error::Config) with the `organization` feature and no
+    /// organization current.
     pub fn record(queue: impl Into<String>, result_key: impl Into<String>) -> PendingRatings {
         PendingRatings {
             queue: queue.into(),
@@ -241,7 +244,9 @@ pub struct Recorded {
 ///
 /// [`Error::Invalid`](crate::Error::Invalid) for a result that can't be one (no players, one
 /// team, a player twice, more than 100 players, a place of 0, a key that isn't one),
-/// [`Error::UnknownQueue`](crate::Error::UnknownQueue).
+/// [`Error::UnknownQueue`](crate::Error::UnknownQueue), and
+/// [`Error::Config`](crate::Error::Config) with the `organization` feature and no organization
+/// current.
 impl IntoFuture for PendingRatings {
     type Output = laravel::Result<Recorded>;
     type IntoFuture = Pin<Box<dyn Future<Output = Self::Output> + Send>>;
@@ -351,23 +356,22 @@ impl Recording<'_> {
         // the lock below, while an upsert takes the row's exclusive lock at once.
         let start = self.queue.ratings.start();
         for player in self.players {
-            db::table("matchmaking_ratings")
-                .upsert(
-                    values! {
-                        organization_id: self.organization_id,
-                        queue: self.queue.name.as_str(),
-                        player_id: player,
-                        rating: start.rating,
-                        deviation: start.deviation,
-                        volatility: start.volatility,
-                        games: 0,
-                        created_at: self.now,
-                        updated_at: self.now,
-                    },
-                    ["organization_id", "queue", "player_id"],
-                    values! { games: db::col("matchmaking_ratings.games") },
-                )
-                .await?;
+            unscoped(db::table("matchmaking_ratings").upsert(
+                values! {
+                    organization_id: self.organization_id,
+                    queue: self.queue.name.as_str(),
+                    player_id: player,
+                    rating: start.rating,
+                    deviation: start.deviation,
+                    volatility: start.volatility,
+                    games: 0,
+                    created_at: self.now,
+                    updated_at: self.now,
+                },
+                ["organization_id", "queue", "player_id"],
+                values! { games: db::col("matchmaking_ratings.games") },
+            ))
+            .await?;
         }
         // A locking read sees each row as it is now, not as the transaction's snapshot has it. One
         // statement a player: an `IN (..)` that MySQL scans whole would lock other results' rows.
@@ -405,7 +409,10 @@ impl Recording<'_> {
             rating.games += 1;
             rating.updated_at = self.now;
             PlayerRating::query()
-                .filter(PlayerRating::id.eq(rating.id))
+                .filter(
+                    PlayerRating::organization_id.eq(self.organization_id)
+                        & PlayerRating::id.eq(rating.id),
+                )
                 .update_values(values! {
                     rating: rating.rating,
                     deviation: rating.deviation,

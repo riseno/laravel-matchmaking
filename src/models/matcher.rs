@@ -6,7 +6,8 @@
 
 mod fill;
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
+use std::sync::Arc;
 
 use laravel::db::{self, Condition, col, values};
 use laravel::str::Ulid;
@@ -16,7 +17,8 @@ use serde_json::Value;
 
 use self::fill::{Candidate, Found};
 use crate::events::broadcast::tickets_ended;
-use crate::events::outbox::{self, Event};
+use crate::events::outbox::{self, Event, OutboxRow};
+use crate::integrations::organization::{as_tenant, current_organization, tenants, unscoped};
 use crate::models::hand_off::DynHandOff;
 use crate::models::join::ATTEMPTS;
 use crate::models::queue::{Queue, Queues};
@@ -47,30 +49,29 @@ pub(crate) struct Ran {
     pub assigned: usize,
 }
 
-/// One run of every queue at `now`, as `matchmaking:match` runs it every second. A queue's error
+/// One run of every queue at `now`, as `matchmaking:match` runs it every second: each organization
+/// with work, as that organization, so its hand-offs and listeners are its own. A queue's error
 /// and the listeners' errors don't stop it: once every queue ran, it fails with them, and the
 /// events go out again in a minute.
 pub(crate) async fn run(now: Timestamp) -> laravel::Result<Ran> {
+    let queues = Queues::current().await?.all();
     let mut runner = Runner::at(now);
-    let mut errors = Vec::new();
-    for queue in Queues::current().await?.all() {
-        for organization_id in organizations(&queue).await? {
-            let lease = laravel::str::ulid().to_string();
-            if !take(organization_id, &queue.name, &lease, now).await? {
-                runner.ran.skipped += 1;
-                continue;
-            }
-            let worked = Box::pin(runner.queue(&queue, organization_id)).await;
-            release(organization_id, &queue.name, &lease).await?;
-            match worked {
-                Ok(()) => runner.ran.queues += 1,
-                Err(error) => errors.push(format!("queue {:?} failed: {error}", queue.name)),
-            }
+    for tenant in tenants(working(&queues, now).await?).await? {
+        let ran = as_tenant(&tenant, || Box::pin(runner.organization(&queues))).await;
+        if let Err(error) = ran {
+            runner
+                .errors
+                .push(format!("organization {} failed: {error}", tenant.id));
         }
     }
-    runner.listeners.extend(outbox::publish_due().await?);
-    if !runner.listeners.is_empty() {
-        let listeners: Vec<String> = runner.listeners.iter().map(ToString::to_string).collect();
+    let Runner {
+        ran,
+        mut errors,
+        listeners,
+        ..
+    } = runner;
+    if !listeners.is_empty() {
+        let listeners: Vec<String> = listeners.iter().map(ToString::to_string).collect();
         errors.push(format!(
             "{} events failed in a listener (matchmaking_outbox.last_error keeps each error): {}",
             listeners.len(),
@@ -78,7 +79,7 @@ pub(crate) async fn run(now: Timestamp) -> laravel::Result<Ran> {
         ));
     }
     if errors.is_empty() {
-        return Ok(runner.ran);
+        return Ok(ran);
     }
     Err(laravel::Error::msg(format!(
         "matchmaking:match ran every queue, and {}",
@@ -86,17 +87,51 @@ pub(crate) async fn run(now: Timestamp) -> laravel::Result<Ran> {
     )))
 }
 
-/// The organizations with work in `queue`: searching tickets, or matched ones whose hand-off is
-/// running.
-async fn organizations(queue: &Queue) -> laravel::Result<Vec<i64>> {
+/// The statuses of `queue`'s tickets with work: searching, and matched while a hand-off runs.
+fn working_statuses(queue: &Queue) -> Vec<TicketStatus> {
     let mut working = vec![TicketStatus::Searching];
     if queue.hand_off.is_some() {
         working.push(TicketStatus::Matched);
     }
+    working
+}
+
+/// The organizations with work in the shared database, across all of them: tickets with work in a
+/// queue, or events to publish.
+async fn working(queues: &[Arc<Queue>], now: Timestamp) -> laravel::Result<Vec<i64>> {
+    let mut ids = BTreeSet::new();
+    for queue in queues {
+        let tickets = TicketRow::queue.eq(queue.name.as_str())
+            & TicketRow::status.is_in(working_statuses(queue));
+        ids.extend(
+            unscoped(
+                TicketRow::query()
+                    .filter(tickets)
+                    .distinct()
+                    .pluck(TicketRow::organization_id),
+            )
+            .await?,
+        );
+    }
+    ids.extend(
+        OutboxRow::query()
+            .filter(outbox::due(now))
+            .distinct()
+            .pluck(OutboxRow::organization_id)
+            .await?,
+    );
+    Ok(ids.into_iter().collect())
+}
+
+/// Whether `queue` has work in the organization.
+async fn has_work(organization_id: i64, queue: &Queue) -> laravel::Result<bool> {
     TicketRow::query()
-        .filter(TicketRow::queue.eq(queue.name.as_str()) & TicketRow::status.is_in(working))
-        .distinct()
-        .pluck(TicketRow::organization_id)
+        .filter(
+            TicketRow::organization_id.eq(organization_id)
+                & TicketRow::queue.eq(queue.name.as_str())
+                & TicketRow::status.is_in(working_statuses(queue)),
+        )
+        .exists()
         .await
 }
 
@@ -153,10 +188,17 @@ fn free(now: Timestamp) -> Condition {
     Matchup::locked_until.is_null() | Matchup::locked_until.le(now)
 }
 
+/// `matchup`'s row, in its organization.
+pub(crate) fn of(matchup: &Matchup) -> Condition {
+    Matchup::organization_id.eq(matchup.organization_id) & Matchup::id.eq(matchup.id)
+}
+
 /// One run, and what it did.
 struct Runner {
     now: Timestamp,
     ran: Ran,
+    /// The queues' errors.
+    errors: Vec<String>,
     /// The listeners' errors.
     listeners: Vec<laravel::Error>,
 }
@@ -166,8 +208,41 @@ impl Runner {
         Self {
             now,
             ran: Ran::default(),
+            errors: Vec::new(),
             listeners: Vec::new(),
         }
+    }
+
+    /// One run of each of `queues` with work in the current organization, under its lease, then
+    /// the events earlier runs left there.
+    async fn organization(&mut self, queues: &[Arc<Queue>]) -> laravel::Result<()> {
+        let organization_id = current_organization("matchmaking:match")?;
+        for queue in queues {
+            if !has_work(organization_id, queue).await? {
+                continue;
+            }
+            let lease = laravel::str::ulid().to_string();
+            if !take(organization_id, &queue.name, &lease, self.now).await? {
+                self.ran.skipped += 1;
+                continue;
+            }
+            let worked = Box::pin(self.queue(queue, organization_id)).await;
+            release(organization_id, &queue.name, &lease).await?;
+            match worked {
+                Ok(()) => self.ran.queues += 1,
+                Err(error) if organization_id == 0 => {
+                    self.errors
+                        .push(format!("queue {:?} failed: {error}", queue.name));
+                }
+                Err(error) => self.errors.push(format!(
+                    "queue {:?} of organization {organization_id} failed: {error}",
+                    queue.name
+                )),
+            }
+        }
+        let failed = outbox::publish_due(organization_id).await?;
+        self.listeners.extend(failed);
+        Ok(())
     }
 
     /// One run of `queue` in an organization, under its lease.
@@ -211,7 +286,7 @@ impl Runner {
         // ponytail: one hand-off after another, each up to its timeout; hand them off at once
         // (`task::map`) if a queue's hand-off is slow and finds many matchups a run.
         for matchup in claimed {
-            self.publish(matchup.id, Event::Found).await;
+            self.publish(&matchup, Event::Found).await;
             if let Some(hand_off) = &queue.hand_off {
                 self.place(hand_off.as_ref(), matchup).await?;
             }
@@ -232,9 +307,7 @@ impl Runner {
             return Ok(());
         };
         let leased = Matchup::query()
-            .filter(
-                Matchup::id.eq(matchup.id) & Matchup::status.eq(MatchupStatus::Found) & free(now),
-            )
+            .filter(of(&matchup) & Matchup::status.eq(MatchupStatus::Found) & free(now))
             .increment(Matchup::hand_off_attempts, 1)
             .locked_until(Some(until))
             .await?;
@@ -265,7 +338,7 @@ impl Runner {
         };
         let error = outbox::cut(&refused);
         Matchup::query()
-            .filter(Matchup::id.eq(matchup.id) & Matchup::status.eq(MatchupStatus::Found))
+            .filter(of(&matchup) & Matchup::status.eq(MatchupStatus::Found))
             .update()
             .last_error(Some(error.clone()))
             .locked_until(None::<Timestamp>)
@@ -289,7 +362,7 @@ impl Runner {
         let assigned = db::transaction_with_attempts(ATTEMPTS, async |_| {
             Box::pin(async {
                 let placed = Matchup::query()
-                    .filter(Matchup::id.eq(matchup.id) & Matchup::status.eq(MatchupStatus::Found))
+                    .filter(of(matchup) & Matchup::status.eq(MatchupStatus::Found))
                     .update()
                     .status(MatchupStatus::Assigned)
                     .connection(Some(&assignment.connection))
@@ -312,7 +385,7 @@ impl Runner {
                 if placed != 1 || tickets != rows {
                     return Err(Taken.into());
                 }
-                outbox::record(matchup.id, Event::Assigned).await
+                outbox::record(matchup.organization_id, matchup.id, Event::Assigned).await
             })
             .await
         })
@@ -320,7 +393,7 @@ impl Runner {
         match assigned {
             Ok(()) => {
                 self.ran.assigned += 1;
-                self.publish(matchup.id, Event::Assigned).await;
+                self.publish(matchup, Event::Assigned).await;
                 Ok(())
             }
             Err(error) if error.is::<Taken>() => {
@@ -336,9 +409,9 @@ impl Runner {
         }
     }
 
-    /// Publishes `event` of matchup `id`, keeping a listener's error for the end of the run.
-    async fn publish(&mut self, id: Ulid, event: Event) {
-        if let Err(error) = outbox::publish(id, event).await {
+    /// Publishes `event` of `matchup`, keeping a listener's error for the end of the run.
+    async fn publish(&mut self, matchup: &Matchup, event: Event) {
+        if let Err(error) = outbox::publish(matchup.organization_id, matchup.id, event).await {
             self.listeners.push(error);
         }
     }
@@ -388,7 +461,7 @@ pub(crate) async fn fail(matchup: &Matchup, now: Timestamp) -> laravel::Result<b
     let failed = db::transaction_with_attempts(ATTEMPTS, async |_| {
         Box::pin(async {
             let failed = Matchup::query()
-                .filter(Matchup::id.eq(matchup.id) & Matchup::status.eq(MatchupStatus::Found))
+                .filter(of(matchup) & Matchup::status.eq(MatchupStatus::Found))
                 .update()
                 .status(MatchupStatus::Failed)
                 .locked_until(None::<Timestamp>)
@@ -546,7 +619,7 @@ async fn claim(
             {
                 return Err(Taken.into());
             }
-            outbox::record(id, Event::Found).await?;
+            outbox::record(organization_id, id, Event::Found).await?;
             Ok(matchup)
         })
         .await
@@ -567,16 +640,16 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-    use crate::common::{Cluster, cluster, cluster_of, user};
+    use crate::common::{Cluster, ORGANIZATION, cluster, cluster_of, unscoped, user};
     use crate::events::outbox::OutboxRow;
     use crate::{HandOff, Matchmaking, MatchmakingServiceProvider, Party, Queue};
 
-    /// One run of the queue `name` in organization 0, now, without its lease: as runs on two
-    /// servers whose leases both ran out.
+    /// One run of the queue `name` in the tests' organization, now, without its lease: as runs on
+    /// two servers whose leases both ran out.
     async fn unleased(name: &str) {
         let queue = Queues::current().await.unwrap().get(name).unwrap();
         let mut runner = Runner::at(laravel::now().timestamp());
-        Box::pin(runner.queue(&queue, 0)).await.unwrap();
+        Box::pin(runner.queue(&queue, ORGANIZATION)).await.unwrap();
     }
 
     /// Asserts that each ticket is in one matchup at most, with every row of it, and no row names
@@ -584,8 +657,8 @@ mod tests {
     async fn whole(cluster: &Cluster) -> usize {
         cluster
             .on(0, async || {
-                let rows = TicketRow::query().get().await.unwrap();
-                let matchups = Matchup::query().get().await.unwrap();
+                let rows = unscoped(TicketRow::query().get()).await.unwrap();
+                let matchups = unscoped(Matchup::query().get()).await.unwrap();
                 let mut seen = HashSet::new();
                 for matchup in &matchups {
                     for ticket in matchup.tickets.iter() {
@@ -676,7 +749,7 @@ mod tests {
                 Matchmaking::queue("duel").join(&user(1)).await.unwrap();
                 Matchmaking::queue("duel").join(&user(2)).await.unwrap();
                 unleased("duel").await;
-                Matchup::query().first().await.unwrap().unwrap()
+                unscoped(Matchup::query().first()).await.unwrap().unwrap()
             })
             .await
     }
@@ -690,7 +763,7 @@ mod tests {
             .race(8, |_| {
                 Box::pin(async {
                     let queue = Queues::current().await.unwrap().get("duel").unwrap();
-                    let matchup = Matchup::query().first().await.unwrap().unwrap();
+                    let matchup = unscoped(Matchup::query().first()).await.unwrap().unwrap();
                     let mut runner = Runner::at(laravel::now().timestamp());
                     let hand_off = queue.hand_off.as_deref().unwrap();
                     runner.place(hand_off, matchup).await.unwrap();
@@ -700,8 +773,7 @@ mod tests {
         assert_eq!(calls.most.load(Ordering::SeqCst), 1);
         let attempts = cluster
             .on(0, async || {
-                Matchup::query()
-                    .first()
+                unscoped(Matchup::query().first())
                     .await
                     .unwrap()
                     .unwrap()
@@ -716,11 +788,13 @@ mod tests {
         let tickets = matchup.tickets.0.clone();
         cluster
             .on(0, async || {
-                TicketRow::query()
-                    .filter(TicketRow::ticket_id.is_in(tickets))
-                    .pluck(TicketRow::status)
-                    .await
-                    .unwrap()
+                unscoped(
+                    TicketRow::query()
+                        .filter(TicketRow::ticket_id.is_in(tickets))
+                        .pluck(TicketRow::status),
+                )
+                .await
+                .unwrap()
             })
             .await
     }
@@ -748,7 +822,9 @@ mod tests {
             let matchup = found(&cluster).await;
             // A connection open on the second server too, so neither side waits for one.
             cluster
-                .on(1, async || Matchup::query().first().await.unwrap())
+                .on(1, async || {
+                    unscoped(Matchup::query().first()).await.unwrap()
+                })
                 .await;
             let now: Timestamp = "2026-12-20T09:00:30Z".parse().unwrap();
             let assignment = Assignment::new(serde_json::json!({ "host": "1" }));
@@ -771,7 +847,7 @@ mod tests {
             let id = matchup.id;
             let after = cluster
                 .on(0, async || {
-                    Matchup::query().find(id).await.unwrap().unwrap()
+                    unscoped(Matchup::query().find(id)).await.unwrap().unwrap()
                 })
                 .await;
             let rows = statuses(&cluster, &matchup).await;
@@ -784,7 +860,9 @@ mod tests {
                     assert_eq!(rows, [TicketStatus::Searching; 2]);
                     let events = cluster
                         .on(0, async || {
-                            OutboxRow::query().pluck(OutboxRow::event).await.unwrap()
+                            unscoped(OutboxRow::query().pluck(OutboxRow::event))
+                                .await
+                                .unwrap()
                         })
                         .await;
                     assert_eq!(events, [Event::Found], "no MatchAssigned");

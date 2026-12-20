@@ -429,21 +429,25 @@ testing::assert_queued(&user, queue), assert_matched, assert_not_queued
   again), across organizations. Ratings stay. A party's rows can go in two statements, and a
   matchup up to its tickets' TTL before them; a result key pruned lets that result apply again.
 
-## The game-server and organization features (a later step)
+## The game-server and organization features
 
-- **`game-server`**, once laravel-game-server is on crates.io: `GameServerHandOff`, a `HandOff`
-  that calls `GameServers::allocate(matchup.region)` with the matchup's teams (named `1`, `2`, ..)
-  and properties as the session and `matchup.id` as the allocation key, and answers each player's
-  `Seat` as their seat; `NoServerReady` is the routine retry above. A listener on `MatchCompleted`
-  records the ratings, keyed by the game match's id, and one on `MatchAbandoned` puts its tickets
-  back to `searching`.
-- **`organization`** also puts the organization in the channel (`matchmaking.{organization}.{player}`)
-  or checks it in the channel's callback: two organizations' players of one id would share it.
-- **`organization`**, once laravel-organization 0.3.0 is out: queues' tickets, matchups and
-  ratings per organization. Every table has `organization_id` (`0` without the feature) and every
-  index starts with it; every call goes through `current_organization()` (`0` today). With
-  the feature it fails closed with no organization current (`Config`), as laravel-leaderboard
-  and laravel-game-server do; the matcher runs each organization's queue as that organization.
+- **`game-server`**: `GameServerHandOff`, a `HandOff` that calls `GameServers::allocate` in the
+  matchup's region (or the hand-off's own, for tickets that named none) with the matchup's teams
+  (named `1`, `2`, ..) and properties as the session and `matchup.id` as the allocation key, and
+  answers each player's `Seat` as their seat; `NoServerReady` is the routine retry above. A
+  listener on `MatchCompleted` records the ratings, keyed by the game match's id, and one on
+  `MatchAbandoned` puts its tickets back to `searching` at the front, as a hand-off that ran out
+  does, or expires them past their TTL. With a database for each organization, the allocation runs
+  on the central database, where laravel-game-server's tables are.
+- **`organization`** puts the organization's id in the channel
+  (`matchmaking.{organization}.{player}`), authorised only while it's current: two
+  organizations' players of one id would share it otherwise.
+- **`organization`**: queues' tickets, matchups and ratings per organization, the models behind
+  laravel-organization's guard. Every table has `organization_id` (`0` without the feature) and
+  every index starts with it; every call goes through `current_organization()`, which fails
+  closed with no organization current (`Config`), as laravel-leaderboard and laravel-game-server
+  do; the matcher runs each active organization's queues as that organization, and the prune each
+  database. The outbox carries `organization_id` too, so each organization's run publishes its own.
 
 ## Errors
 
@@ -472,7 +476,7 @@ Every table has `organization_id` (`0` without the `organization` feature) first
 | `matchmaking_queues` | queue and organization: the matcher's lease | `id`, `organization_id`, `queue`, `runner`, `locked_until`, `runs`, `last_run_at` | unique `(organization_id, queue)` |
 | `matchmaking_ratings` | player and queue | `id`, `organization_id`, `queue`, `player_id` (binary on MySQL), `rating`, `deviation`, `volatility`, `games`, timestamps | unique `(organization_id, queue, player_id)` |
 | `matchmaking_results` | result applied to the ratings | `id`, `organization_id`, `queue`, `result_key` (binary on MySQL), `created_at` | unique `(organization_id, queue, result_key)`; `(created_at)` |
-| `matchmaking_outbox` | event of a matchup | `id`, `matchup_id` ULID, `event` (`found`, `assigned`), `attempts`, `locked_until`, `published_at`, `last_error`, `created_at` | unique `(matchup_id, event)`; `(published_at, id)` |
+| `matchmaking_outbox` | event of a matchup | `id`, `organization_id`, `matchup_id` ULID, `event` (`found`, `assigned`), `attempts`, `locked_until`, `published_at`, `last_error`, `created_at` | unique `(matchup_id, event)`; `(published_at, id)`; `(organization_id, published_at, id)` |
 
 ## Race-free on any number of app servers (owner's rule 4)
 

@@ -15,12 +15,16 @@ use serde::Deserialize;
 /// println!("{:.0} ± {:.0} after {} games", rating.rating, rating.deviation, rating.games);
 /// # Ok(()) }
 /// ```
+#[cfg_attr(
+    feature = "organization",
+    laravel_organization::belongs_to_organization
+)]
 #[model(table = "matchmaking_ratings")]
 #[derive(Deserialize, PartialEq)]
 #[non_exhaustive]
 pub struct PlayerRating {
     pub id: u64,
-    /// The organization it belongs to: `0` until the `organization` feature.
+    /// The organization it belongs to: `0` without the `organization` feature.
     #[default]
     pub organization_id: i64,
     pub queue: String,

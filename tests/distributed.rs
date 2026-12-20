@@ -5,7 +5,7 @@ mod common;
 
 use std::collections::{BTreeSet, HashMap};
 
-use common::{Cluster, Seats, cluster_of, user};
+use common::{Cluster, Seats, cluster_of, unscoped, user};
 use laravel::db::{self, col};
 use laravel::str::Ulid;
 use laravel_matchmaking::prelude::*;
@@ -24,11 +24,13 @@ fn provider() -> MatchmakingServiceProvider {
 async fn rows(cluster: &Cluster, ticket: Ulid) -> Vec<Option<String>> {
     cluster
         .on(0, async move || {
-            db::table("matchmaking_tickets")
-                .filter(col("ticket_id").eq(ticket))
-                .pluck("matchup_id")
-                .await
-                .unwrap()
+            unscoped(
+                db::table("matchmaking_tickets")
+                    .filter(col("ticket_id").eq(ticket))
+                    .pluck("matchup_id"),
+            )
+            .await
+            .unwrap()
         })
         .await
 }
@@ -93,7 +95,7 @@ async fn joins_cancels_and_matcher_runs_on_every_server_put_each_ticket_in_one_m
     cluster.on(0, async || testing::run_matcher().await).await;
 
     let matchups = cluster
-        .on(0, async || Matchup::query().get().await.unwrap())
+        .on(0, async || unscoped(Matchup::query().get()).await.unwrap())
         .await;
     let mut seen = BTreeSet::new();
     for matchup in &matchups {

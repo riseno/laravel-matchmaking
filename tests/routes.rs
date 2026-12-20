@@ -5,7 +5,7 @@ mod common;
 
 use common::{
     Cluster, Tokens, User, application, assigned, cluster_with, duel, matched, queues, signing_in,
-    user,
+    unscoped, user,
 };
 use laravel::db::{self, col, values};
 use laravel::http::{HeaderValue, Next, Request, Response, middleware};
@@ -152,13 +152,15 @@ async fn a_matched_ticket_shows_its_matchup_and_once_assigned_each_player_their_
     let id = a.id;
     cluster
         .on(0, async || {
-            db::table("matchmaking_tickets")
-                .filter(col("ticket_id").eq(id))
-                .update(
-                    values! { status: TicketStatus::Expired, reason: TicketReason::HandOffFailed },
-                )
-                .await
-                .unwrap();
+            unscoped(
+                db::table("matchmaking_tickets")
+                    .filter(col("ticket_id").eq(id))
+                    .update(
+                        values! { status: TicketStatus::Expired, reason: TicketReason::HandOffFailed },
+                    ),
+            )
+            .await
+            .unwrap();
         })
         .await;
     let expired = shown(&cluster, &uri, 1).await;

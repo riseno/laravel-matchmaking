@@ -16,16 +16,20 @@ publish = false
 
 [package.metadata.docs.rs]
 # Models need a database driver to build.
-features = ["laravel/database-sqlite"]
+features = ["game-server", "organization", "laravel/database-sqlite"]
 
 [features]
 default = []
-# Room for two features in a later step, once their crates are on crates.io:
-# `game-server` (laravel-game-server: allocate each matchup, ratings from MatchCompleted) and
-# `organization` (laravel-organization 0.3: queues, tickets and ratings per organization).
+# `GameServerHandOff`: each matchup allocated on laravel-game-server, ratings from its results.
+game-server = ["dep:laravel-game-server"]
+# Queues' tickets, matchups and ratings per laravel-organization organization; with
+# `game-server`, its fleets and matches too.
+organization = ["dep:laravel-organization", "laravel-game-server?/organization"]
 
 [dependencies]
 laravel = { package = "laravel-rust", version = "=0.4.0", default-features = false, features = ["database"] }
+laravel-game-server = { version = "0.1", optional = true }
+laravel-organization = { version = "0.3", optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # Glicko-2, Elo and Weng-Lin; no dependencies of its own.
@@ -36,3 +40,5 @@ tracing = "0.1"
 [dev-dependencies]
 laravel = { package = "laravel-rust", version = "=0.4.0", default-features = false, features = ["database-sqlite"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+# A match server's check of the join tokens a seat carries, on the ring that laravel-rust builds.
+laravel-game-server-client = { version = "0.1", default-features = false, features = ["ring"] }

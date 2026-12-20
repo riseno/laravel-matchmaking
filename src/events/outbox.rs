@@ -47,6 +47,8 @@ impl fmt::Display for Event {
 #[model(table = "matchmaking_outbox")]
 pub(crate) struct OutboxRow {
     pub id: u64,
+    /// Its matchup's organization.
+    pub organization_id: i64,
     pub matchup_id: Ulid,
     pub event: Event,
     /// How many times a publisher claimed it.
@@ -58,11 +60,16 @@ pub(crate) struct OutboxRow {
     pub created_at: Timestamp,
 }
 
-/// Writes `event` of `matchup_id` to the outbox, once: call it inside the transaction that made
-/// the change, and [`publish`] it after the commit.
-pub(crate) async fn record(matchup_id: Ulid, event: Event) -> laravel::Result<()> {
+/// Writes `event` of `matchup_id`, `organization_id`'s, to the outbox, once: call it inside the
+/// transaction that made the change, and [`publish`] it after the commit.
+pub(crate) async fn record(
+    organization_id: i64,
+    matchup_id: Ulid,
+    event: Event,
+) -> laravel::Result<()> {
     db::table("matchmaking_outbox")
         .insert_or_ignore(values! {
+            organization_id: organization_id,
             matchup_id: matchup_id,
             event: event,
             attempts: 0,
@@ -72,10 +79,15 @@ pub(crate) async fn record(matchup_id: Ulid, event: Event) -> laravel::Result<()
     Ok(())
 }
 
-/// Dispatches `event` of `matchup_id` if no publisher holds it and it isn't published: claimed for
-/// a minute, sent with the matchup as it is now, then marked published. A listener's error stays
-/// on the row, which goes out again after the minute, and comes back here as the error.
-pub(crate) async fn publish(matchup_id: Ulid, event: Event) -> laravel::Result<()> {
+/// Dispatches `event` of `matchup_id`, `organization_id`'s, if no publisher holds it and it isn't
+/// published: claimed for a minute, sent with the matchup as it is now, then marked published. A
+/// listener's error stays on the row, which goes out again after the minute, and comes back here
+/// as the error. Run it as the organization, so its listeners are.
+pub(crate) async fn publish(
+    organization_id: i64,
+    matchup_id: Ulid,
+    event: Event,
+) -> laravel::Result<()> {
     let now = laravel::now().timestamp();
     let row = OutboxRow::matchup_id.eq(matchup_id) & OutboxRow::event.eq(event);
     // `attempts + 1` changes the row, so MySQL counts it as PostgreSQL and SQLite do.
@@ -88,7 +100,11 @@ pub(crate) async fn publish(matchup_id: Ulid, event: Event) -> laravel::Result<(
         return Ok(());
     }
     // Gone only once it was pruned: there's no one left to tell.
-    let sent = match Matchup::query().find(matchup_id).await? {
+    let matchup = Matchup::query()
+        .filter(Matchup::organization_id.eq(organization_id) & Matchup::id.eq(matchup_id))
+        .first()
+        .await?;
+    let sent = match matchup {
         Some(matchup) => match event {
             Event::Found => laravel::event::dispatch(MatchFound { matchup }).await,
             Event::Assigned => laravel::event::dispatch(MatchAssigned { matchup }).await,
@@ -115,19 +131,19 @@ pub(crate) async fn publish(matchup_id: Ulid, event: Event) -> laravel::Result<(
     }
 }
 
-/// Publishes up to 200 of the events earlier runs left, a dead publisher's or a failed
-/// listener's, the oldest first: the errors of the listeners that failed.
-pub(crate) async fn publish_due() -> laravel::Result<Vec<laravel::Error>> {
+/// Publishes up to 200 of the events earlier runs left in `organization_id`, a dead publisher's or
+/// a failed listener's, the oldest first: the errors of the listeners that failed.
+pub(crate) async fn publish_due(organization_id: i64) -> laravel::Result<Vec<laravel::Error>> {
     let now = laravel::now().timestamp();
     let due = OutboxRow::query()
-        .filter(due(now))
+        .filter(OutboxRow::organization_id.eq(organization_id) & due(now))
         .order_by(OutboxRow::id.asc())
         .limit(DUE_AT_ONCE)
         .get()
         .await?;
     let mut failed = Vec::new();
     for row in due {
-        if let Err(error) = publish(row.matchup_id, row.event).await {
+        if let Err(error) = publish(organization_id, row.matchup_id, row.event).await {
             failed.push(error);
         }
     }
@@ -135,7 +151,7 @@ pub(crate) async fn publish_due() -> laravel::Result<Vec<laravel::Error>> {
 }
 
 /// A row to publish: not published, and no publisher holds it.
-fn due(now: Timestamp) -> Condition {
+pub(crate) fn due(now: Timestamp) -> Condition {
     OutboxRow::published_at.is_null()
         & (OutboxRow::locked_until.is_null() | OutboxRow::locked_until.le(now))
 }

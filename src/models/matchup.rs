@@ -24,8 +24,9 @@ pub enum MatchupStatus {
     Found,
     /// Its hand-off placed it: its `connection`, and a seat for each player.
     Assigned,
-    /// Its hand-off kept failing past the queue's hand-off timeout: its tickets went back to
-    /// searching, or expired.
+    /// Its hand-off kept failing past the queue's hand-off timeout, or with the `game-server`
+    /// feature its match was abandoned before its result: its tickets went back to searching, or
+    /// expired.
     Failed,
 }
 
@@ -73,12 +74,16 @@ pub struct Team {
 /// }
 /// # Ok(()) }
 /// ```
+#[cfg_attr(
+    feature = "organization",
+    laravel_organization::belongs_to_organization
+)]
 #[model(table = "matchmaking_matchups")]
 #[derive(Deserialize, PartialEq)]
 #[non_exhaustive]
 pub struct Matchup {
     pub id: Ulid,
-    /// The organization it belongs to: `0` until the `organization` feature.
+    /// The organization it belongs to: `0` without the `organization` feature.
     #[default]
     pub organization_id: i64,
     pub queue: String,

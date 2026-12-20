@@ -6,7 +6,8 @@ mod common;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use common::{
-    Cluster, User, application, assigned, cluster_with, duel, matched, queues, signing_in, user,
+    Cluster, User, application, assigned, channel, cluster_with, duel, matched, queues, signing_in,
+    unscoped, user,
 };
 use laravel::broadcast::{self, BroadcastFake};
 use laravel::db::{self, col, values};
@@ -51,7 +52,7 @@ async fn app(provider: MatchmakingServiceProvider) -> Cluster {
 async fn publish<E: DeserializeOwned + Send + Sync + 'static>(cluster: &Cluster, id: Ulid) {
     cluster
         .on(0, async || {
-            let matchup = Matchup::query().find(id).await.unwrap().unwrap();
+            let matchup = unscoped(Matchup::query().find(id)).await.unwrap().unwrap();
             let event: E = serde_json::from_value(json!({ "matchup": matchup })).unwrap();
             laravel::event::dispatch(event).await.unwrap();
         })
@@ -97,7 +98,7 @@ async fn a_player_may_subscribe_to_their_own_channel_alone() {
             .post("/broadcasting/auth")
             .json(json!({ "socket_id": "1234.5678", "channel_name": channel }))
     };
-    let granted = subscribe("private-matchmaking.7").acting_as(&user(7)).await;
+    let granted = subscribe(&channel("7")).acting_as(&user(7)).await;
     granted.assert_ok();
     assert!(
         granted.json()["auth"]
@@ -106,11 +107,11 @@ async fn a_player_may_subscribe_to_their_own_channel_alone() {
         "{}",
         granted.text()
     );
-    subscribe("private-matchmaking.8")
+    subscribe(&channel("8"))
         .acting_as(&user(7))
         .await
         .assert_forbidden();
-    subscribe("private-matchmaking.7").await.assert_forbidden();
+    subscribe(&channel("7")).await.assert_forbidden();
 }
 
 #[tokio::test]
@@ -125,11 +126,11 @@ async fn a_matchup_found_then_assigned_sends_each_player_their_ticket_without_a_
         shown,
         [
             (
-                "private-matchmaking.1".to_owned(),
+                channel("1"),
                 json!({ "player": "1", "ticket": route(&cluster, a.id, 1).await })
             ),
             (
-                "private-matchmaking.2".to_owned(),
+                channel("2"),
                 json!({ "player": "2", "ticket": route(&cluster, b.id, 2).await })
             ),
         ]
@@ -173,11 +174,13 @@ async fn a_broadcast_that_fails_skips_its_player_and_the_apps_listeners_still_ru
     let id = a.id;
     cluster
         .on(0, async || {
-            db::table("matchmaking_tickets")
-                .filter(col("ticket_id").eq(id))
-                .update(values! { player_id: "player one" })
-                .await
-                .unwrap();
+            unscoped(
+                db::table("matchmaking_tickets")
+                    .filter(col("ticket_id").eq(id))
+                    .update(values! { player_id: "player one" }),
+            )
+            .await
+            .unwrap();
         })
         .await;
     let matchup = matched(&cluster, "duel", &[&a, &b]).await;
@@ -186,7 +189,7 @@ async fn a_broadcast_that_fails_skips_its_player_and_the_apps_listeners_still_ru
     publish::<MatchFound>(&cluster, matchup).await;
     let shown = sent(&fake);
     assert_eq!(shown.len(), 1);
-    assert_eq!(shown[0].0, "private-matchmaking.2");
+    assert_eq!(shown[0].0, channel("2"));
     assert!(
         FOUND.load(Ordering::Relaxed) > before,
         "the app's listener ran"

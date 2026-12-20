@@ -5,7 +5,7 @@ mod common;
 
 use std::future::Future;
 
-use common::{Cluster, assigned, cluster, duel, matched, user};
+use common::{Cluster, assigned, cluster, duel, in_organization, matched, user};
 use laravel_matchmaking::testing;
 use serde_json::json;
 
@@ -15,10 +15,13 @@ async fn panic_of<F: Future<Output = ()> + Send + 'static>(
     assertion: impl FnOnce() -> F + Send + 'static,
 ) -> String {
     let app = cluster.app().clone();
-    let panic = tokio::spawn(async move { app.scope(async || assertion().await).await })
-        .await
-        .expect_err("the assertion panics")
-        .into_panic();
+    let panic = tokio::spawn(async move {
+        app.scope(async || in_organization(async || assertion().await).await)
+            .await
+    })
+    .await
+    .expect_err("the assertion panics")
+    .into_panic();
     panic
         .downcast_ref::<String>()
         .cloned()

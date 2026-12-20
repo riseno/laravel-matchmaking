@@ -11,7 +11,14 @@ MatchmakingServiceProvider::new() -> Self
 Queue::define(name) -> Queue
 Queue .teams(count, size) | .players(min, max) .rule(rule) .ticket_ttl(span) .ratings(system)
       .hand_off(impl HandOff) .hand_off_timeout(span)
+GameServerHandOff::new() .region(r) .fleet(f) .label(k, v)    // feature game-server
+laravel_matchmaking::migrations() -> Migrations              // feature organization
 ```
+
+| Feature | What it adds |
+| --- | --- |
+| `game-server` | `GameServerHandOff`, and the listeners on laravel-game-server's `MatchCompleted` (the ratings) and `MatchAbandoned` (the tickets back) |
+| `organization` | Everything per laravel-organization organization, failing closed with none current; `migrations()` for `DatabasePerOrganization`; with `game-server`, laravel-game-server's own `organization` feature |
 
 | Queue setting | Default | Bounds |
 | --- | --- | --- |
@@ -64,7 +71,7 @@ Queue .teams(count, size) | .players(min, max) .rule(rule) .ticket_ttl(span) .ra
 | `TicketReason`, `.message()` | Why it expired: `NoMatch` ("No match was found in time."), `HandOffFailed` ("No game server was free in time.") |
 | `Matchup` | Model of `matchmaking_matchups`: `id`, `organization_id`, `queue`, `status`, `region`, `teams`, `players`, `tickets` (oldest first), `properties` (each applied `Equal`'s value and `Overlap`'s shared elements), `connection`, `hand_off_attempts` (every call), `hand_off_until`, `last_error`, `found_at`, `assigned_at`, timestamps |
 | `matchup.seat(player) -> Option<&Value>` | A player's own seat from the hand-off; never serialized |
-| `MatchupStatus` | `Found` (final without a hand-off), `Assigned`, `Failed` (its hand-off ran out) |
+| `MatchupStatus` | `Found` (final without a hand-off), `Assigned`, `Failed` (its hand-off ran out, or its laravel-game-server match was abandoned) |
 | `Team { players, rating }` | A matchup's team: its players, and their mean rating |
 | `HandOff` | `async fn hand_off(&self, &Matchup) -> laravel::Result<Assignment>`: where a matchup plays; called outside any transaction, one server at a time, until it answers or `hand_off_timeout` passes |
 | `Assignment::new(connection)` `.seat(player, seat)` | What every player gets, and what one player alone gets; a seat for a player not in the matchup is refused |
@@ -73,7 +80,9 @@ Queue .teams(count, size) | .players(min, max) .rule(rule) .ticket_ttl(span) .ra
 | `Ratings::of(&player, queue).await -> PlayerRating` | The player's rating, or the system's start, not saved (`id` 0, `games` 0) |
 | `Ratings::record(queue, key)` `.team(players, place)` `.place(&player, place)` `.await -> Recorded { applied, ratings }` | A result, applied once per key: `applied` is `false` for a key applied already, `ratings` are its players' now, in the order it named them; place 1 is first and equal places draw; `Invalid` for no players, a team of none, one team, a player twice, more than 100 players, a place of 0, or a key empty, over 128 characters or with a control character |
 | `PlayerRating` | Model of `matchmaking_ratings`: `rating`, `deviation`, `volatility`, `games` |
-| `Matchmaking::channels::<U>(channel)` | Authorises `private-matchmaking.{player}` for the signed-in `U` of that id alone, in the app's channels file |
+| `Matchmaking::channels::<U>(channel)` | Authorises `private-matchmaking.{player}` for the signed-in `U` of that id alone, in the app's channels file; with `organization`, `private-matchmaking.{organization}.{player}`, only while that organization is current |
+| `GameServerHandOff` | A `HandOff` that allocates on laravel-game-server: in the matchup's region, else `.region(r)`'s (a matchup with neither fails its call); `.fleet(f)` and `.label(k, v)` narrow the servers; teams `1`, `2`, ..; `matchup.properties` as the session; `matchup.id` as the allocation key. Its connection is the `Allocation` without the join tokens, each player's seat their `Seat` |
+| `laravel_matchmaking::migrations()` | The crate's migrations, for `DatabasePerOrganization::new().migrations(..)` |
 | `testing::run_matcher().await` | One run of every queue, now; panics with the run's error |
 | `testing::assert_queued`, `assert_matched`, `assert_not_queued` `(&player, queue).await` | The player's latest ticket `searching`, `matched` or `assigned`, or none open; a failure says where the ticket is |
 
@@ -87,6 +96,7 @@ GET /api{MATCHMAKING_PATH}/tickets/{ticket}    .tokens::<G>(), the api group
 Cache-Control: no-store
 404 {"message": "We can't find that ticket.", "error": "unknown_ticket", "ticket_id": ".."}
 TicketUpdated on private-matchmaking.{player}: {"player", "ticket"}, the route's data without "seat"
+               on private-matchmaking.{organization}.{player} with the organization feature
 ```
 
 The route answers a ticket only to a player on it; any other id, a ULID or not, is `404`. The
@@ -96,11 +106,32 @@ alone, without their ratings. A guest is laravel's `401`.
 The broadcast is queued and carries no seat; one that fails is logged at `warn`, and a player whose
 id a channel name can't hold gets none.
 
+## laravel-game-server's events
+
+| Event | What the listener does |
+| --- | --- |
+| `MatchCompleted` | Records the result in the matchup's queue's ratings, keyed by the match's id, so once; a team's place is its best player's. A queue that's gone is skipped with a `warn` |
+| `MatchAbandoned` | Fails the `assigned` matchup; each ticket goes back to `searching` at the front with `hand_off_failed` while its TTL lasts and its players have no other open ticket, and otherwise expires with `hand_off_failed`. Conditional, so a second delivery finishes the first |
+
+Each acts only on a match a `GameServerHandOff` placed: its allocation key is a matchup of the
+organization dispatched as, whose connection is that match.
+
+## Organizations
+
+With the `organization` feature every call above runs in laravel-organization's current
+organization, and with none current is `Config` naming the call: `join`, `ticket_of`,
+`Ticket::find`, `ticket.cancel()`, `ticket.matchup()`, `Ratings::of`, `Ratings::record` and the
+ticket route (a `500`); the `testing` assertions panic saying so. `Ticket`'s rows, `Matchup` and `PlayerRating` are
+`#[belongs_to_organization]`, so the guard refuses a query of them that names no organization.
+`matchmaking:match` runs each organization that isn't trashed or suspended as that organization,
+and `matchmaking:prune` every organization's rows; with `DatabasePerOrganization`, each in the
+organization's own database.
+
 ## Commands
 
 | Command | Schedule | What it does |
 | --- | --- | --- |
-| `matchmaking:match` | every second, on every server | Each queue under its own 30 s lease: expiry, failed hand-offs, hand-offs left over, matching, the claims, then `MatchFound` and the hand-offs; then the events earlier runs left. A queue's error or a listener's fails the run once every queue ran |
+| `matchmaking:match` | every second, on every server | Each organization's queues, each under its own 30 s lease: expiry, failed hand-offs, hand-offs left over, matching, the claims, then `MatchFound` and the hand-offs; then the events earlier runs left. A queue's error or a listener's fails the run once every queue ran |
 | `matchmaking:prune` | daily, on every server | Deletes ticket rows that ended, matchups, published outbox rows and result keys older than `MATCHMAKING_PRUNE_AFTER_DAYS`, 1,000 a statement; ratings stay |
 
 ## Errors
@@ -121,7 +152,8 @@ expects JSON gets `{"message", "error", ..fields}`; only `Config` is reported.
 
 ## Tables
 
-Every table has `organization_id` (`0` without the `organization` feature) first in its indexes.
+Every table has `organization_id` (`0` without the `organization` feature), first in the indexes
+an organization's queries use.
 `player_id` and `result_key` compare exactly on every database: on MySQL and MariaDB they have a
 binary collation, as MySQL's default ignores case and accents.
 
@@ -132,4 +164,4 @@ binary collation, as MySQL's default ignores case and accents.
 | `matchmaking_queues` | queue and organization: the matcher's lease | `(organization_id, queue)` |
 | `matchmaking_ratings` | player and queue | `(organization_id, queue, player_id)` |
 | `matchmaking_results` | result applied to the ratings | `(organization_id, queue, result_key)` |
-| `matchmaking_outbox` | event of a matchup, published at least once | `(matchup_id, event)` |
+| `matchmaking_outbox` | event of a matchup, published at least once by its organization's run | `(matchup_id, event)` |

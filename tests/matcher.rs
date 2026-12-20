@@ -6,7 +6,7 @@ mod common;
 
 use std::collections::BTreeSet;
 
-use common::{Cluster, User, cluster, cluster_of, error, user};
+use common::{Cluster, ORGANIZATION, User, cluster, cluster_of, error, unscoped, user};
 use laravel::db::{self, col, values};
 use laravel::testing::prelude::*;
 use laravel::time::{Timestamp, ToSpan};
@@ -20,13 +20,13 @@ async fn rate(cluster: &Cluster, queue: &str, player: u64, rating: f64) {
     cluster
         .on(0, async move || {
             let now = laravel::now().timestamp();
-            db::table("matchmaking_ratings")
-                .insert(values! {
-                    organization_id: 0, queue: queue, player_id: player.to_string(), rating: rating,
-                    deviation: 80.0, volatility: 0.06, games: 10, created_at: now, updated_at: now,
-                })
-                .await
-                .unwrap();
+            unscoped(db::table("matchmaking_ratings").insert(values! {
+                organization_id: ORGANIZATION, queue: queue, player_id: player.to_string(),
+                rating: rating, deviation: 80.0, volatility: 0.06, games: 10, created_at: now,
+                updated_at: now,
+            }))
+            .await
+            .unwrap();
         })
         .await;
 }
@@ -114,35 +114,38 @@ async fn run(cluster: &Cluster) {
 async fn matchups_are_whole(cluster: &Cluster) -> usize {
     cluster
         .on(0, async || {
-            let matchups = Matchup::query().get().await.unwrap();
+            let matchups = unscoped(Matchup::query().get()).await.unwrap();
             let (mut seen, mut players) = (BTreeSet::new(), 0);
             for matchup in &matchups {
                 for &ticket in matchup.tickets.iter() {
                     assert!(seen.insert(ticket), "ticket {ticket} is in two matchups");
                     let rows = db::table("matchmaking_tickets").filter(col("ticket_id").eq(ticket));
-                    let claimed = rows
-                        .clone()
-                        .filter(
-                            col("matchup_id").eq(matchup.id)
-                                & col("status").is_in(["matched", "assigned"]),
-                        )
-                        .count()
-                        .await
-                        .unwrap();
+                    let claimed = unscoped(
+                        rows.clone()
+                            .filter(
+                                col("matchup_id").eq(matchup.id)
+                                    & col("status").is_in(["matched", "assigned"]),
+                            )
+                            .count(),
+                    )
+                    .await
+                    .unwrap();
                     assert_eq!(
                         claimed,
-                        rows.count().await.unwrap(),
+                        unscoped(rows.count()).await.unwrap(),
                         "every row of ticket {ticket} is in matchup {}",
                         matchup.id
                     );
                 }
                 players += matchup.players.len() as u64;
             }
-            let in_matchups = db::table("matchmaking_tickets")
-                .filter(col("matchup_id").is_not_null())
-                .count()
-                .await
-                .unwrap();
+            let in_matchups = unscoped(
+                db::table("matchmaking_tickets")
+                    .filter(col("matchup_id").is_not_null())
+                    .count(),
+            )
+            .await
+            .unwrap();
             assert_eq!(in_matchups, players, "no row names a matchup it isn't in");
             matchups.len()
         })
@@ -462,7 +465,7 @@ async fn a_run_skips_a_queue_another_run_holds_and_takes_it_once_the_lease_ran_o
             let held: Timestamp = "2026-12-20T09:00:30Z".parse().unwrap();
             db::table("matchmaking_queues")
                 .insert(values! {
-                    organization_id: 0, queue: "duel", runner: "another-run",
+                    organization_id: ORGANIZATION, queue: "duel", runner: "another-run",
                     locked_until: held, runs: 1,
                 })
                 .await
@@ -576,7 +579,9 @@ async fn cancels_and_joins_racing_the_matcher_end_one_way_or_the_other() {
     // A connection open on every server, so no run waits for its first one.
     for server in 0..4 {
         cluster
-            .on(server, async || Matchup::query().first().await.unwrap())
+            .on(server, async || {
+                unscoped(Matchup::query().first()).await.unwrap()
+            })
             .await;
     }
     let (mut cancelled, mut too_late) = (0, 0);
@@ -663,7 +668,7 @@ async fn a_ticket_whose_rows_the_runs_limit_cut_waits_for_the_next_run() {
             let rows: Vec<_> = (0..995_u64)
                 .map(|player| {
                     values! {
-                        ticket_id: laravel::str::ulid(), organization_id: 0, queue: "brawl",
+                        ticket_id: laravel::str::ulid(), organization_id: ORGANIZATION, queue: "brawl",
                         player_id: player.to_string(), queued: true, status: TicketStatus::Searching,
                         size: 1, player_rating: 1500.0, rating: 1500.0,
                         regions: db::Json(Vec::<String>::new()),
@@ -672,7 +677,9 @@ async fn a_ticket_whose_rows_the_runs_limit_cut_waits_for_the_next_run() {
                     }
                 })
                 .collect();
-            db::table("matchmaking_tickets").insert(rows).await.unwrap();
+            unscoped(db::table("matchmaking_tickets").insert(rows))
+                .await
+                .unwrap();
         })
         .await;
     let mut alone = Vec::new();
