@@ -1,10 +1,176 @@
-//! Step 4: with `MatchmakingServiceProvider::broadcast()`, `TicketUpdated` on
-//! `private-matchmaking.{player}` when a player's ticket is matched, assigned or expires, each
-//! player with their own seat.
+//! With `MatchmakingServiceProvider::broadcast()`, `TicketUpdated` on
+//! `private-matchmaking.{player}` when a player's ticket is matched, assigned or ends: the
+//! route's body without the seat, which a player reads from the route alone.
 
+use laravel::auth::{Authenticatable, Authenticated};
+use laravel::broadcast::{self, Channels};
 use laravel::container::Registrar;
+use laravel::event::Event;
+use laravel::routing::Params;
+use laravel::str::Ulid;
+use serde_json::json;
 
-/// Step 4: the broadcast's listeners and its channel.
-pub(crate) fn register(_app: &mut Registrar) {
-    todo!("step 4: the broadcast")
+use crate::models::player::player_id;
+use crate::models::ticket::TicketRow;
+use crate::{MatchAssigned, MatchFound, Matchable, Matchmaking, Matchup, Ticket};
+
+/// The broadcast's listeners: a matchup found or assigned, and tickets that ended.
+pub(crate) fn register(app: &mut Registrar) {
+    app.events()
+        .listen(async |event: Event<MatchFound>| matchup_changed(&event.matchup).await)
+        .listen(async |event: Event<MatchAssigned>| matchup_changed(&event.matchup).await)
+        .listen(async |event: Event<TicketsEnded>| {
+            changed(event.organization_id, &event.tickets, None).await;
+        });
+}
+
+/// Send `matchup`'s tickets to their players.
+async fn matchup_changed(matchup: &Matchup) {
+    changed(matchup.organization_id, &matchup.tickets, Some(matchup)).await;
+}
+
+/// Tickets that ended or went back to searching, for [`tickets_ended`]'s listener, which only
+/// `.broadcast()` registers.
+#[derive(Event)]
+pub(crate) struct TicketsEnded {
+    organization_id: i64,
+    tickets: Vec<Ulid>,
+}
+
+/// Broadcast `tickets` of `organization_id` to their players as they are now, with
+/// `.broadcast()`; nothing without it. Inside a transaction it waits for the commit, as an event
+/// does.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "step 5 calls it from the matcher's expiry")
+)]
+pub(crate) async fn tickets_ended(organization_id: i64, tickets: &[Ulid]) {
+    let ended = TicketsEnded {
+        organization_id,
+        tickets: tickets.to_vec(),
+    };
+    if let Err(error) = laravel::event::dispatch(ended).await {
+        tracing::warn!("couldn't broadcast the tickets that ended: {error}");
+    }
+}
+
+/// Send each of `tickets` to its players, as the route shows it then, with `matchup` (the one
+/// that changed) if they're in it. Polling is the baseline, so a failure is logged and the event
+/// goes on to the app's own listeners.
+async fn changed(organization_id: i64, tickets: &[Ulid], matchup: Option<&Matchup>) {
+    let rows = TicketRow::query()
+        .filter(
+            TicketRow::organization_id.eq(organization_id)
+                & TicketRow::ticket_id.is_in(tickets.to_vec()),
+        )
+        .order_by(TicketRow::ticket_id.asc())
+        .order_by(TicketRow::id.asc())
+        .get()
+        .await;
+    let rows = match rows {
+        Ok(rows) => rows,
+        Err(error) => {
+            tracing::warn!("couldn't read the tickets to broadcast: {error}");
+            return;
+        }
+    };
+    for rows in rows.chunk_by(|a, b| a.ticket_id == b.ticket_id) {
+        let Some(ticket) = Ticket::from_rows(rows.to_vec()) else {
+            continue;
+        };
+        let shown = ticket.shown(matchup, None);
+        for player in &ticket.players {
+            let sent = broadcast::private(format!("matchmaking.{player}"))
+                .send(
+                    "TicketUpdated",
+                    json!({ "player": player, "ticket": shown }),
+                )
+                .await;
+            if let Err(error) = sent {
+                tracing::warn!(ticket = %ticket.id, player, "couldn't broadcast the ticket: {error}");
+            }
+        }
+    }
+}
+
+impl Matchmaking {
+    /// Authorise `private-matchmaking.{player}`, where
+    /// [`broadcast()`](crate::MatchmakingServiceProvider::broadcast) sends each player's ticket as
+    /// `TicketUpdated`, for that player alone: the signed-in `U` whose id is `{player}`. Call it
+    /// in your app's `src/routes/channels.rs`, which `routing.channels(..)` serves at
+    /// `POST /broadcasting/auth`.
+    ///
+    /// ```no_run
+    /// # use laravel::auth::{Authenticatable, RememberToken};
+    /// # use laravel::hash::PasswordHash;
+    /// # use laravel::model::model;
+    /// # use laravel_matchmaking::prelude::*;
+    /// # #[model]
+    /// # #[derive(Authenticatable)]
+    /// # pub struct User { pub id: u64, pub email: String, #[serde(skip)] pub password: PasswordHash, #[serde(skip)] pub remember_token: Option<RememberToken> }
+    /// # impl Matchable for User {}
+    /// use laravel::broadcast::Channels;
+    ///
+    /// pub fn routes(channel: &mut Channels) {
+    ///     Matchmaking::channels::<User>(channel);
+    /// }
+    /// ```
+    ///
+    /// A client listens for `TicketUpdated`, whose payload is `{"player": .., "ticket": ..}`, the
+    /// ticket as the route answers it without the seat: once it's `assigned`, the client reads
+    /// its seat from the route.
+    pub fn channels<U: Matchable + Authenticatable>(channel: &mut Channels) {
+        channel.private("matchmaking.{player}", own_channel::<U>);
+    }
+}
+
+/// Whether the signed-in player is `{player}`.
+async fn own_channel<U: Matchable + Authenticatable>(
+    Params(player): Params<String>,
+    Authenticated(user): Authenticated<U>,
+) -> bool {
+    player_id(&user) == player
+}
+
+#[cfg(test)]
+mod tests {
+    use laravel::broadcast;
+    use serde_json::Value;
+
+    use super::*;
+    use crate::common::{cluster_of, queues, user};
+    use crate::models::ticket::expire;
+
+    #[tokio::test]
+    async fn tickets_that_ended_go_to_their_players_with_broadcast_alone() {
+        for (provider, sends) in [(queues().broadcast(), 1), (queues(), 0)] {
+            let cluster = cluster_of(1, provider).await;
+            cluster.travel_to("2026-12-20T09:00:00Z");
+            let ticket = cluster
+                .on(0, async || {
+                    Matchmaking::queue("duel").join(&user(7)).await.unwrap()
+                })
+                .await;
+            cluster.travel_to("2026-12-20T09:01:00Z");
+            let sent = cluster
+                .on(0, async || {
+                    let fake = broadcast::fake();
+                    expire(0, "duel", None, laravel::now().timestamp())
+                        .await
+                        .unwrap();
+                    tickets_ended(0, &[ticket.id]).await;
+                    fake.broadcast_named("TicketUpdated")
+                })
+                .await;
+            assert_eq!(sent.len(), sends);
+            if let Some(sent) = sent.first() {
+                assert_eq!(sent.channels, ["private-matchmaking.7"]);
+                let ticket = &sent.payload["ticket"];
+                assert_eq!(
+                    (&ticket["status"], &ticket["reason"], &ticket["matchup"]),
+                    (&"expired".into(), &"no_match".into(), &Value::Null)
+                );
+            }
+        }
+    }
 }
