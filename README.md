@@ -143,8 +143,14 @@ let ticket = Matchmaking::queue("ranked-2v2")
   read from their rating in the queue (the system's start for a player with none).
 - **Regions** are the ticket's, in order: its matchup's tickets share one. A ticket with none takes
   any.
-- A party of no players, a player twice, more than a team, a bad region or a rule's property
-  missing is `Invalid`, with a plain reason for the player and what to fix for the developer.
+- A party of no players, a player twice, more than a team, a bad region, a rule's property
+  missing, an `Overlap` list of more than 32 elements or a property nested more than 32 deep is
+  `Invalid`, with a plain reason for the player and what to fix for the developer.
+- **The app decides who joins and what with**: a party is whoever the app puts in it, so build one
+  only of players who agreed to play together. Regions and properties are a ticket's pool, so map
+  a client's choice onto your own list rather than passing its text on: two players who name a
+  region nobody else names are matched only with each other, and in a ranked queue they can trade
+  wins. Throttle your join route; each player has one open ticket per queue.
 
 ## Find matchups
 
@@ -211,6 +217,10 @@ TTL. A ticket still failing when its TTL runs out expires with `hand_off_failed`
 was free in time." `hand_off_attempts` counts every call, and a call may come twice for one
 matchup, so key what it does by `matchup.id`.
 
+A queue may gain or lose its hand-off from one deploy to the next: a matchup found without one
+stays final, and players matched for a hand-off the queue no longer has go back to searching, at
+the front, as soon as one of them joins again.
+
 ## Follow a ticket
 
 ```rust,no_run
@@ -234,7 +244,10 @@ match ticket.as_ref().map(|ticket| ticket.status) {
 | `cancelled` | `ticket.cancel()`: only a `searching` ticket; once matched it's `AlreadyMatched` |
 | `expired` | Its TTL passed: `reason` is `no_match`, or `hand_off_failed` when no server was free |
 
-A cancel of a ticket that ended already answers it as it is, so a retry is `Ok`.
+A cancel of a ticket that ended already answers it as it is, so a retry is `Ok`. `Ticket::find`
+and `ticket.cancel()` don't know who's asking: before an app's own route shows or cancels a
+ticket, it checks that `ticket.players` has the signed-in player. A ticket id isn't a secret: a
+party's `already_queued` names the open ticket of the member who has one.
 
 **Players poll the route.** `.routes::<User>()` serves it in the `web` group for the session's
 player; `.tokens::<G>()` serves it again under `/api` for game clients that sign in with a bearer
@@ -266,14 +279,16 @@ let provider = MatchmakingServiceProvider::new()
 ```text
 200 {"data": {"id": "01k7..", "queue": "duel", "status": "assigned", "reason": null, "players": ["7"],
               "regions": ["eu"], "created_at": "..", "expires_at": "..",
-              "matchup": {"id": "01k7..", "region": "eu", "teams": [{"players": ["7"], "rating": 1500.0}, ..],
+              "matchup": {"id": "01k7..", "region": "eu", "teams": [{"players": ["7"]}, {"players": ["9"]}],
                           "connection": {"address": "203.0.113.7"}, "seat": {"token": ".."}}}}
 404 {"message": "We can't find that ticket.", "error": "unknown_ticket", "ticket_id": ".."}
 ```
 
-It answers a ticket only to a player on it, with that player's own seat alone; any other id is
-`404`, so ids can't be probed. `matchup` is `null` until the ticket is matched, and `connection`
-and `seat` are `null` until it's assigned. A guest gets laravel's own `401`.
+It answers a ticket only to a player on it, with that player's own seat alone, and
+`Cache-Control: no-store`, so no cache keeps the seat; any other id is `404`, so ids can't be
+probed. `matchup` is `null` until the ticket is matched, and `connection` and `seat` are `null`
+until it's assigned. The teams are their players alone: a team's rating (`Matchup.teams`) is the
+app's to show or keep hidden. A guest gets laravel's own `401`.
 
 **Or listen.** With `.broadcast()`, each player gets `TicketUpdated` on
 `private-matchmaking.{player}` when their ticket is matched, assigned, sent back to searching or
@@ -323,12 +338,13 @@ Weng-Lin rates every team at once; Glicko-2 and Elo rate each player against eve
 one opponent, as one rating period for Glicko-2 and the sum of the changes for Elo.
 
 - **A result applies once**: a repeat of its key is `applied: false` with the ratings as they
-  are, so an at-least-once event can feed it. MySQL compares keys without case, so use the game's
-  match id, not names that differ only in case.
+  are, so an at-least-once event can feed it. Keys and player ids compare exactly on every
+  database, MySQL too. Feed it from the game server's result, not from a player's client.
 - **Two results of one player at once are both applied**: each locks its players' rating rows in
   player id order.
-- No players, a team of none, one team, a player twice, a place of 0, or a key that's empty, over
-  128 characters or has a control character is `Invalid`, and nothing is written.
+- No players, a team of none, one team, a player twice, more than 100 players, a place of 0, or a
+  key that's empty, over 128 characters or has a control character is `Invalid`, and nothing is
+  written.
 
 ## When a call is refused
 
@@ -384,7 +400,8 @@ Every write is one conditional statement, or rows a unique index admits once, in
 one open ticket per player is a unique index on the open rows, and a ticket's status moves only
 by an `UPDATE` of all its rows from the status it had, counted, so a cancel racing the matcher's
 claim ends one way or the other, never half, and no ticket is ever in two matchups. Each queue's
-lease only saves the servers work. Events go through an outbox, written with the change. Nothing
+lease only saves the servers work, and a queue whose run fails doesn't keep the others from
+theirs. Events go through an outbox, written with the change. Nothing
 uses a cache lock, which deadlocks on MySQL's database store. The tests race several apps as
 servers on SQLite, PostgreSQL 16 and MySQL 8.4.
 

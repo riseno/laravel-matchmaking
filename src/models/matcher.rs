@@ -47,11 +47,12 @@ pub(crate) struct Ran {
     pub assigned: usize,
 }
 
-/// One run of every queue at `now`, as `matchmaking:match` runs it every second. The listeners'
-/// errors don't stop it: once every queue ran, it fails with them, and their events go out again
-/// in a minute.
+/// One run of every queue at `now`, as `matchmaking:match` runs it every second. A queue's error
+/// and the listeners' errors don't stop it: once every queue ran, it fails with them, and the
+/// events go out again in a minute.
 pub(crate) async fn run(now: Timestamp) -> laravel::Result<Ran> {
     let mut runner = Runner::at(now);
+    let mut errors = Vec::new();
     for queue in Queues::current().await?.all() {
         for organization_id in organizations(&queue).await? {
             let lease = laravel::str::ulid().to_string();
@@ -61,19 +62,27 @@ pub(crate) async fn run(now: Timestamp) -> laravel::Result<Ran> {
             }
             let worked = Box::pin(runner.queue(&queue, organization_id)).await;
             release(organization_id, &queue.name, &lease).await?;
-            worked?;
-            runner.ran.queues += 1;
+            match worked {
+                Ok(()) => runner.ran.queues += 1,
+                Err(error) => errors.push(format!("queue {:?} failed: {error}", queue.name)),
+            }
         }
     }
     runner.listeners.extend(outbox::publish_due().await?);
-    if runner.listeners.is_empty() {
+    if !runner.listeners.is_empty() {
+        let listeners: Vec<String> = runner.listeners.iter().map(ToString::to_string).collect();
+        errors.push(format!(
+            "{} events failed in a listener (matchmaking_outbox.last_error keeps each error): {}",
+            listeners.len(),
+            listeners.join("; ")
+        ));
+    }
+    if errors.is_empty() {
         return Ok(runner.ran);
     }
-    let errors: Vec<String> = runner.listeners.iter().map(ToString::to_string).collect();
     Err(laravel::Error::msg(format!(
-        "matchmaking:match ran every queue, and {} events failed in a listener (matchmaking_outbox.last_error keeps each error): {}",
-        errors.len(),
-        errors.join("; ")
+        "matchmaking:match ran every queue, and {}",
+        errors.join("; and ")
     )))
 }
 
@@ -335,8 +344,9 @@ impl Runner {
     }
 }
 
-/// The `found` matchups of a queue whose hand-off ran out: past `hand_off_until`, or with a ticket
-/// past its TTL.
+/// The `found` matchups of a queue whose hand-off ran out: past `hand_off_until`, or with an open
+/// ticket past its TTL. A matchup made while the queue had no hand-off closed its tickets, and is
+/// final.
 async fn failing(
     organization_id: i64,
     queue: &str,
@@ -347,6 +357,7 @@ async fn failing(
             TicketRow::organization_id.eq(organization_id)
                 & TicketRow::queue.eq(queue)
                 & TicketRow::status.eq(TicketStatus::Matched)
+                & TicketRow::queued.eq(true)
                 & TicketRow::expires_at.le(now),
         )
         .distinct()
@@ -372,8 +383,8 @@ async fn failing(
 
 /// Fails `matchup`, if it's still `found`, in one transaction: its tickets past their TTL expire,
 /// and the others go back to searching at the front, keeping their wait and their TTL, both with
-/// `hand_off_failed`. Whether this run failed it.
-async fn fail(matchup: &Matchup, now: Timestamp) -> laravel::Result<bool> {
+/// `hand_off_failed`. Whether this call failed it.
+pub(crate) async fn fail(matchup: &Matchup, now: Timestamp) -> laravel::Result<bool> {
     let failed = db::transaction_with_attempts(ATTEMPTS, async |_| {
         Box::pin(async {
             let failed = Matchup::query()

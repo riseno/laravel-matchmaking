@@ -29,5 +29,10 @@ The first release, on Laravel Rust 0.4.
   once are both applied.
 - **`matchmaking:prune`**, daily: ended tickets, matchups, published events and result keys older
   than `MATCHMAKING_PRUNE_AFTER_DAYS`.
+- **Limits from a security review**: a ticket's property nests 32 deep at most and an `Overlap`
+  list has 32 elements at most; a result has 100 players at most; player ids and result keys
+  compare exactly on MySQL too; the ticket route answers `Cache-Control: no-store` and shows teams
+  without their ratings; a queue whose run fails doesn't stop the others; a queue may gain or lose
+  its hand-off between deploys.
 - **Testing**: `testing::run_matcher`, `assert_queued`, `assert_matched`, `assert_not_queued`.
 - Tested with several apps as servers on SQLite, PostgreSQL 16 and MySQL 8.4.

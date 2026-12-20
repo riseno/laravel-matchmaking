@@ -54,10 +54,10 @@ Queue .teams(count, size) | .players(min, max) .rule(rule) .ticket_ttl(span) .ra
 | `Matchable` | The trait a player model implements, with no methods: its key, as text, is the player's id (1 to 64 characters, no control character, no space at either end) |
 | `Party::of(players)`, `party.players()` | Several players on one ticket and one team; `join` takes a `&Party` or a `&M: Matchable` too |
 | `Matchmaking::queue(name)` | A queue's handle, with no I/O |
-| `.join(who) -> PendingJoin` `.regions(regions)` `.property(key, value)` `.await -> Ticket` | A `searching` ticket: up to 16 regions in order of preference, up to 32 properties in 4 KB of JSON, every rule's property given |
+| `.join(who) -> PendingJoin` `.regions(regions)` `.property(key, value)` `.await -> Ticket` | A `searching` ticket: up to 16 regions in order of preference, up to 32 properties in 4 KB of JSON, each nested 32 deep at most, every rule's property given, an `Overlap`'s a list of 1 to 32 strings or numbers |
 | `.ticket_of(&player).await -> Option<Ticket>` | The player's latest ticket in the queue, open or not |
-| `Ticket::find(id).await -> Option<Ticket>` | A ticket, by its ULID |
-| `ticket.cancel().await -> Ticket` | `searching` to `cancelled`; an ended ticket as it is; `AlreadyMatched` once matched |
+| `Ticket::find(id).await -> Option<Ticket>` | A ticket, by its ULID, whoever asks: check `ticket.players` before showing it |
+| `ticket.cancel().await -> Ticket` | `searching` to `cancelled`; an ended ticket as it is; `AlreadyMatched` once matched; whoever asks |
 | `ticket.matchup().await -> Option<Matchup>` | Its matchup, once matched |
 | `Ticket { id, organization_id, queue, status, reason, players, rating, regions, properties, matchup_id, team, created_at, expires_at, ended_at }` | `Serialize`; `rating` is its players' mean; `team` is 1-based |
 | `TicketStatus` | `Searching`, `Matched`, `Assigned`, `Cancelled`, `Expired` |
@@ -71,7 +71,7 @@ Queue .teams(count, size) | .players(min, max) .rule(rule) .ticket_ttl(span) .ra
 | `MatchFound { matchup }` | A matchup was found, after its commit, at least once; a listener's error fails `matchmaking:match` and it's sent again a minute later |
 | `MatchAssigned { matchup }` | Its hand-off placed it, at least once; the seats aren't serialized, so a queued listener reads `Matchup::query().find(id)` |
 | `Ratings::of(&player, queue).await -> PlayerRating` | The player's rating, or the system's start, not saved (`id` 0, `games` 0) |
-| `Ratings::record(queue, key)` `.team(players, place)` `.place(&player, place)` `.await -> Recorded { applied, ratings }` | A result, applied once per key: `applied` is `false` for a key applied already, `ratings` are its players' now, in the order it named them; place 1 is first and equal places draw; `Invalid` for no players, a team of none, one team, a player twice, a place of 0, or a key empty, over 128 characters or with a control character |
+| `Ratings::record(queue, key)` `.team(players, place)` `.place(&player, place)` `.await -> Recorded { applied, ratings }` | A result, applied once per key: `applied` is `false` for a key applied already, `ratings` are its players' now, in the order it named them; place 1 is first and equal places draw; `Invalid` for no players, a team of none, one team, a player twice, more than 100 players, a place of 0, or a key empty, over 128 characters or with a control character |
 | `PlayerRating` | Model of `matchmaking_ratings`: `rating`, `deviation`, `volatility`, `games` |
 | `Matchmaking::channels::<U>(channel)` | Authorises `private-matchmaking.{player}` for the signed-in `U` of that id alone, in the app's channels file |
 | `testing::run_matcher().await` | One run of every queue, now; panics with the run's error |
@@ -83,14 +83,16 @@ Queue .teams(count, size) | .players(min, max) .rule(rule) .ticket_ttl(span) .ra
 GET {MATCHMAKING_PATH}/tickets/{ticket}        .routes::<U>(), the web group
 GET /api{MATCHMAKING_PATH}/tickets/{ticket}    .tokens::<G>(), the api group
 200 {"data": {"id", "queue", "status", "reason", "players", "regions", "created_at", "expires_at",
-              "matchup": null | {"id", "region", "teams", "connection", "seat"}}}
+              "matchup": null | {"id", "region", "teams": [{"players"}, ..], "connection", "seat"}}}
+Cache-Control: no-store
 404 {"message": "We can't find that ticket.", "error": "unknown_ticket", "ticket_id": ".."}
 TicketUpdated on private-matchmaking.{player}: {"player", "ticket"}, the route's data without "seat"
 ```
 
 The route answers a ticket only to a player on it; any other id, a ULID or not, is `404`. The
 `matchup` is shown while the ticket is `matched` or `assigned`; `connection` and `seat` are
-`null` until it's assigned, and `seat` is the signed-in player's own. A guest is laravel's `401`.
+`null` until it's assigned, and `seat` is the signed-in player's own. The teams are their players
+alone, without their ratings. A guest is laravel's `401`.
 The broadcast is queued and carries no seat; one that fails is logged at `warn`, and a player whose
 id a channel name can't hold gets none.
 
@@ -98,7 +100,7 @@ id a channel name can't hold gets none.
 
 | Command | Schedule | What it does |
 | --- | --- | --- |
-| `matchmaking:match` | every second, on every server | Each queue under its own 30 s lease: expiry, failed hand-offs, hand-offs left over, matching, the claims, then `MatchFound` and the hand-offs; then the events earlier runs left |
+| `matchmaking:match` | every second, on every server | Each queue under its own 30 s lease: expiry, failed hand-offs, hand-offs left over, matching, the claims, then `MatchFound` and the hand-offs; then the events earlier runs left. A queue's error or a listener's fails the run once every queue ran |
 | `matchmaking:prune` | daily, on every server | Deletes ticket rows that ended, matchups, published outbox rows and result keys older than `MATCHMAKING_PRUNE_AFTER_DAYS`, 1,000 a statement; ratings stay |
 
 ## Errors
@@ -120,6 +122,8 @@ expects JSON gets `{"message", "error", ..fields}`; only `Config` is reported.
 ## Tables
 
 Every table has `organization_id` (`0` without the `organization` feature) first in its indexes.
+`player_id` and `result_key` compare exactly on every database: on MySQL and MariaDB they have a
+binary collation, as MySQL's default ignores case and accents.
 
 | Table | One row per | Unique |
 | --- | --- | --- |

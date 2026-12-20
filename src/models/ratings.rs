@@ -19,7 +19,7 @@ use super::rating_system::{RatingSystem, System};
 use crate::integrations::organization::current_organization;
 use crate::models::join::ATTEMPTS;
 use crate::models::player::player_id;
-use crate::models::queue::{Queue, Queues};
+use crate::models::queue::{MOST_PLAYERS, Queue, Queues};
 use crate::{Error, Matchable, PlayerRating};
 
 /// The longest result key: the `matchmaking_results.result_key` column's.
@@ -77,9 +77,10 @@ impl Ratings {
     /// # Errors
     ///
     /// Awaiting it is [`Error::Invalid`](crate::Error::Invalid) for a result that can't be one,
-    /// saying what to fix: no players, a team of none, one team, a player twice, a place of 0, or
-    /// a key that's empty, over 128 characters or has a control character. It's
-    /// [`Error::UnknownQueue`](crate::Error::UnknownQueue) for a queue that isn't defined.
+    /// saying what to fix: no players, a team of none, one team, a player twice, more than 100
+    /// players, a place of 0, or a key that's empty, over 128 characters or has a control
+    /// character. It's [`Error::UnknownQueue`](crate::Error::UnknownQueue) for a queue that isn't
+    /// defined.
     pub fn record(queue: impl Into<String>, result_key: impl Into<String>) -> PendingRatings {
         PendingRatings {
             queue: queue.into(),
@@ -200,6 +201,16 @@ impl PendingRatings {
                 ));
             }
         }
+        // Each player is rated against every other team, with every player's row locked.
+        if players.len() > MOST_PLAYERS as usize {
+            return Err(Error::invalid(
+                "That result has too many players.",
+                format!(
+                    "{call} has {} players: a result has {MOST_PLAYERS} at most, as a matchup does",
+                    players.len()
+                ),
+            ));
+        }
         Ok(players.into_iter().cloned().collect())
     }
 }
@@ -229,7 +240,7 @@ pub struct Recorded {
 /// # Errors
 ///
 /// [`Error::Invalid`](crate::Error::Invalid) for a result that can't be one (no players, one
-/// team, a player twice, a place of 0, a key that isn't one),
+/// team, a player twice, more than 100 players, a place of 0, a key that isn't one),
 /// [`Error::UnknownQueue`](crate::Error::UnknownQueue).
 impl IntoFuture for PendingRatings {
     type Output = laravel::Result<Recorded>;

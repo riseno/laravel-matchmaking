@@ -146,7 +146,8 @@ impl MatchmakingServiceProvider {
     }
 
     /// Broadcast each player's ticket on `private-matchmaking.{player}` when it's matched,
-    /// assigned or expires, with their own seat, for clients that listen rather than poll.
+    /// assigned, sent back to searching or expires, for clients that listen rather than poll: the
+    /// route's body without the seat, which the player reads from the route.
     ///
     /// ```
     /// let provider = laravel_matchmaking::MatchmakingServiceProvider::new().broadcast();

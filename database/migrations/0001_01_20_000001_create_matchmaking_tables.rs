@@ -1,6 +1,13 @@
-use laravel::db::Transaction;
+use laravel::db::{Driver, Transaction};
 
 pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
+    // Player ids and result keys compare exactly, as on PostgreSQL and SQLite: MySQL's default
+    // collation ignores case and accents, so "Bob" and "bob" would be one player.
+    let exact = match tx.driver() {
+        Driver::MySql => Some("utf8mb4_0900_bin"),
+        Driver::MariaDb => Some("utf8mb4_nopad_bin"),
+        _ => None,
+    };
     // `organization_id` is 0 until the `organization` feature, so the indexes that start with it
     // cover every row. The lengths keep the indexes under MySQL's 3,072 bytes in utf8mb4.
     //
@@ -14,7 +21,10 @@ pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
             table.ulid("ticket_id");
             table.big_integer("organization_id").default(0);
             table.string("queue").length(64);
-            table.string("player_id").length(64);
+            let player = table.string("player_id").length(64);
+            if let Some(exact) = exact {
+                player.collation(exact);
+            }
             table.boolean("queued").nullable();
             table.string("status").length(16);
             table.string("reason").length(32).nullable();
@@ -103,7 +113,10 @@ pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
             table.id();
             table.big_integer("organization_id").default(0);
             table.string("queue").length(64);
-            table.string("player_id").length(64);
+            let player = table.string("player_id").length(64);
+            if let Some(exact) = exact {
+                player.collation(exact);
+            }
             table.double("rating");
             table.double("deviation");
             table.double("volatility");
@@ -120,7 +133,10 @@ pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
             table.id();
             table.big_integer("organization_id").default(0);
             table.string("queue").length(64);
-            table.string("result_key").length(128);
+            let key = table.string("result_key").length(128);
+            if let Some(exact) = exact {
+                key.collation(exact);
+            }
             table.timestamp("created_at");
             table
                 .unique(["organization_id", "queue", "result_key"])

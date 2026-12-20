@@ -110,7 +110,7 @@ async fn a_matched_ticket_shows_its_matchup_and_once_assigned_each_player_their_
         json!({
             "id": matchup,
             "region": "eu",
-            "teams": [{ "players": ["1"], "rating": 1500.0 }, { "players": ["2"], "rating": 1500.0 }],
+            "teams": [{ "players": ["1"] }, { "players": ["2"] }],
             "connection": null,
             "seat": null,
         })

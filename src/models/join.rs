@@ -11,11 +11,12 @@ use laravel::time::Timestamp;
 use serde_json::{Map, Value};
 
 use crate::integrations::organization::current_organization;
+use crate::models::matcher::fail;
 use crate::models::player::player_id;
 use crate::models::queue::{Queue, Queues, is_name};
 use crate::models::rules::Kind;
 use crate::models::ticket::{TicketRow, expire};
-use crate::{Error, Matchable, Party, PlayerRating, Ticket, TicketStatus};
+use crate::{Error, Matchable, Matchup, Party, PlayerRating, Ticket, TicketReason, TicketStatus};
 
 /// How many times a transaction is tried when the database refuses it for a deadlock, as MySQL may
 /// when two parties that share a player join at once.
@@ -29,6 +30,13 @@ const MOST_PROPERTIES: usize = 32;
 
 /// The most bytes of JSON a ticket's properties can be.
 const LARGEST_PROPERTIES: usize = 4_096;
+
+/// The most levels of lists and objects a property's value can nest.
+const DEEPEST_PROPERTY: usize = 32;
+
+/// The most elements an `Overlap` rule's list can have: the matcher compares two tickets' lists
+/// element by element.
+const LONGEST_OVERLAP: usize = 32;
 
 /// The facade: [`Matchmaking::queue`] names a queue, to join it or find a player's ticket in it.
 /// It does no I/O until a call is awaited, so an unknown queue is
@@ -250,6 +258,19 @@ impl PendingJoin {
                 ),
             ));
         }
+        // Deeper than serde_json reads back (128), a ticket would fail every read of its queue.
+        if let Some(key) = self
+            .properties
+            .iter()
+            .find_map(|(key, value)| deeper(value, DEEPEST_PROPERTY).then_some(key))
+        {
+            return Err(Error::invalid(
+                format!("That ticket's {key} is nested too deeply."),
+                format!(
+                    "{call}.property({key:?}, ..) nests lists and objects more than {DEEPEST_PROPERTY} deep: give a flatter value"
+                ),
+            ));
+        }
         let size = Value::Object(self.properties.clone()).to_string().len();
         if self.properties.len() > MOST_PROPERTIES || size > LARGEST_PROPERTIES {
             return Err(Error::invalid(
@@ -283,6 +304,20 @@ impl PendingJoin {
                     ),
                 ));
             }
+            if let Some(list) = value
+                .as_array()
+                .filter(|_| matches!(rule.0, Kind::Overlap(_)))
+                && list.len() > LONGEST_OVERLAP
+            {
+                return Err(Error::invalid(
+                    format!("That ticket's {key} is too long a list."),
+                    format!(
+                        "{call}.property({key:?}, ..) has {} elements: the queue's {} compares lists of {LONGEST_OVERLAP} at most",
+                        list.len(),
+                        rule.describe()
+                    ),
+                ));
+            }
         }
 
         let mut players = players.clone();
@@ -297,6 +332,15 @@ fn is_player(player: &str) -> bool {
     (1..=64).contains(&player.chars().count())
         && !player.contains(char::is_control)
         && player.trim() == player
+}
+
+/// Whether `value` nests lists and objects more than `levels` deep.
+fn deeper(value: &Value, levels: usize) -> bool {
+    match value {
+        Value::Array(list) => levels == 0 || list.iter().any(|value| deeper(value, levels - 1)),
+        Value::Object(map) => levels == 0 || map.values().any(|value| deeper(value, levels - 1)),
+        _ => false,
+    }
 }
 
 /// Whether `value` is a list an `Overlap` rule can compare: one element or more, each a string or
@@ -338,6 +382,7 @@ async fn join(pending: PendingJoin) -> laravel::Result<Ticket> {
         ticket_id,
         organization_id,
         queue: &queue.name,
+        hand_off: queue.hand_off.is_some(),
         players: &players,
         ratings: &ratings,
         rating,
@@ -346,24 +391,29 @@ async fn join(pending: PendingJoin) -> laravel::Result<Ticket> {
         now,
         expires_at,
     };
-    // A stale ticket in the way is expired outside the transaction, which holds no lock by then,
-    // and the join written again. An expired ticket never opens again, so this ends.
+    // A ticket in the way that can't go on is ended outside the transaction, which holds no lock
+    // by then, and the join written again. An ended ticket never opens again, so this ends.
     loop {
         // Boxed: the transaction holds its body inline on the stack in debug builds.
         let written =
             db::transaction_with_attempts(ATTEMPTS, async |_| Box::pin(joining.write()).await)
                 .await;
-        let Some(Stale(stale)) = written
+        let Some(blocked) = written
             .as_ref()
             .err()
-            .and_then(|error| error.downcast_ref())
+            .and_then(|error| error.downcast_ref::<Blocked>())
         else {
             break written?;
         };
-        db::transaction_with_attempts(ATTEMPTS, async |_| {
-            Box::pin(expire(organization_id, &queue.name, Some(*stale), now)).await
-        })
-        .await?;
+        match *blocked {
+            Blocked::Stale(stale) => {
+                db::transaction_with_attempts(ATTEMPTS, async |_| {
+                    Box::pin(expire(organization_id, &queue.name, Some(stale), now)).await
+                })
+                .await?;
+            }
+            Blocked::Orphaned(matchup) => end_orphaned(organization_id, matchup, now).await?,
+        }
     }
     Ok(Ticket {
         id: ticket_id,
@@ -410,12 +460,43 @@ async fn ratings(
         .collect())
 }
 
+/// Ends matchup `id`, found while its queue had a hand-off it has no longer, as a hand-off that
+/// ran out does: its tickets go back to searching at the front, or expire. Its tickets are all
+/// past their TTL if it was pruned since.
+async fn end_orphaned(organization_id: i64, id: Ulid, now: Timestamp) -> laravel::Result<()> {
+    let matchup = Matchup::query()
+        .filter(Matchup::id.eq(id) & Matchup::organization_id.eq(organization_id))
+        .first()
+        .await?;
+    if let Some(matchup) = matchup {
+        fail(&matchup, now).await?;
+        return Ok(());
+    }
+    TicketRow::query()
+        .filter(
+            TicketRow::organization_id.eq(organization_id)
+                & TicketRow::matchup_id.eq(id)
+                & TicketRow::status.eq(TicketStatus::Matched)
+                & TicketRow::queued.eq(true),
+        )
+        .update_values(values! {
+            status: TicketStatus::Expired,
+            reason: TicketReason::HandOffFailed,
+            queued: None::<bool>,
+            ended_at: now,
+        })
+        .await?;
+    Ok(())
+}
+
 /// One join, checked, and what it writes.
 #[derive(Clone, Copy)]
 struct Joining<'a> {
     ticket_id: Ulid,
     organization_id: i64,
     queue: &'a str,
+    /// Whether the queue has a hand-off.
+    hand_off: bool,
     players: &'a [String],
     ratings: &'a HashMap<String, f64>,
     rating: f64,
@@ -425,19 +506,26 @@ struct Joining<'a> {
     expires_at: Timestamp,
 }
 
-/// The open ticket past its TTL that rolls a join back, for the join to expire and try again.
+/// The open ticket that rolls a join back, for the join to end and try again.
 #[derive(Debug, thiserror::Error)]
-#[error("ticket {0} is past its TTL: expire it, then join again")]
-struct Stale(Ulid);
+enum Blocked {
+    /// A searching ticket past its TTL.
+    #[error("ticket {0} is past its TTL: expire it, then join again")]
+    Stale(Ulid),
+    /// A matched ticket of a matchup found while the queue had a hand-off it has no longer.
+    #[error("matchup {0} waits for a hand-off its queue no longer has: end it, then join again")]
+    Orphaned(Ulid),
+}
 
 impl Joining<'_> {
     /// Writes a row per player, in player id order, so two joins that share players take the
     /// unique index's locks in one order. A player with an open ticket keeps their row from being
-    /// written: a ticket of theirs whose TTL ran out is `Stale`, and any other `AlreadyQueued`,
-    /// both rolling the transaction back. The blocking row is read for that player alone, so the
-    /// locks stay on one player's rows (MySQL deadlocks a range's locks under many joins at once),
-    /// and never written here: every join of a stale party's players held its row's shared lock
-    /// and deadlocked upgrading it, which PostgreSQL finds a second later each time.
+    /// written: a ticket of theirs whose TTL ran out is `Stale`, one matched for a hand-off the
+    /// queue no longer has is `Orphaned`, and any other `AlreadyQueued`, each rolling the
+    /// transaction back. The blocking row is read for that player alone, so the locks stay on one
+    /// player's rows (MySQL deadlocks a range's locks under many joins at once), and never written
+    /// here: every join of a stale party's players held its row's shared lock and deadlocked
+    /// upgrading it, which PostgreSQL finds a second later each time.
     async fn write(self) -> laravel::Result<()> {
         let tickets = db::table("matchmaking_tickets");
         for player in self.players {
@@ -471,7 +559,13 @@ impl Joining<'_> {
                 // Closed since the insert looked: write the row again.
                 let Some(open) = open else { continue };
                 if open.status == TicketStatus::Searching && open.expires_at <= self.now {
-                    return Err(Stale(open.ticket_id).into());
+                    return Err(Blocked::Stale(open.ticket_id).into());
+                }
+                if open.status == TicketStatus::Matched
+                    && !self.hand_off
+                    && let Some(matchup) = open.matchup_id
+                {
+                    return Err(Blocked::Orphaned(matchup).into());
                 }
                 return Err(Error::AlreadyQueued {
                     queue: self.queue.to_owned(),

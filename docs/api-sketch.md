@@ -197,8 +197,12 @@ TicketReason { NoMatch, HandOffFailed }, .message()
 - `UnknownQueue` for a queue that isn't defined; `Invalid` for a party of no players, the same
   player twice, more players than a team (or, free-for-all, than `max`), a player id that can't be
   one, more than 16 regions or a region that isn't a name, a property key that isn't a name, more
-  than 32 properties or over 4 KB of them as JSON, or a rule's property missing (an `Overlap`'s
-  not a list of strings or numbers).
+  than 32 properties or over 4 KB of them as JSON, a property nested more than 32 deep, or a rule's
+  property missing (an `Overlap`'s not a list of 1 to 32 strings or numbers). The depth and the
+  list's length are the security review's (the owner's call): past serde_json's 128 levels a
+  ticket could be written but never read, so every run of its queue failed; and the matcher
+  compares two `Overlap` lists element by element for each ticket it tries, so 200 tickets of
+  800-element lists took one run 48 s.
 - Each player's rating in the queue is read first (the system's starting rating for a player with
   none) and kept on the row; the ticket's `rating` is their mean.
 - **One open ticket per player per queue** is a unique index on
@@ -214,6 +218,11 @@ TicketReason { NoMatch, HandOffFailed }, .message()
   once past a party of six took 175 s and 46 failed.
 - The ticket's times are cut to the microsecond, as every database keeps them, so the ticket a
   join answers is the one `Ticket::find` reads back on Linux's nanosecond clock too.
+- A ticket `matched` for a hand-off its queue no longer has (a deploy removed it) blocks a join
+  of its player: the join fails its matchup as a hand-off that ran out does, so its tickets go
+  back to searching at the front, then answers `AlreadyQueued` with that ticket. The matcher
+  can't find such matchups cheaply in a queue without a hand-off, where every matchup stays
+  `found`, so the join, the one place a player is held up by one, ends them.
 
 **Open** means `searching`, or `matched` in a queue with a hand-off. A ticket's status moves
 only by conditional `UPDATE`s of all its rows at once, so its rows never disagree:
@@ -229,7 +238,9 @@ only by conditional `UPDATE`s of all its rows at once, so its rows never disagre
 
 The TTL bounds the retries: a ticket whose matchup's hand-off keeps failing until its TTL runs
 out ends `expired` with `reason` `hand_off_failed`, which a client shows as
-`reason.message()`, "No game server was free in time." (the coordinator's decision 1).
+`reason.message()`, "No game server was free in time." (the coordinator's decision 1). Only an
+open ticket fails this way: a queue given a hand-off by a later deploy leaves the matchups it
+made without one final, as their claim closed their tickets.
 
 In a queue without a hand-off, `matched` is final: the app's `MatchFound` listener decides, and
 the players may queue again at once.
@@ -301,7 +312,9 @@ Each run, for each queue and each organization with work in it:
    The outbox row is claimed for 60 s, the matchup read again, the event dispatched, then marked
    published; a listener's error stays in `last_error`, and **fails `matchmaking:match`** once
    every queue ran (the coordinator's call), so `schedule:run` reports it; the row goes out again
-   after its minute either way. Each run also publishes up to 200 rows earlier runs left.
+   after its minute either way. Each run also publishes up to 200 rows earlier runs left. A
+   queue's own error fails the run the same way, after the other queues ran: one queue that
+   can't run doesn't stop the queues named after it.
 8. **The hand-off**: `hand_off(&matchup)` outside any transaction, under the matchup's own lease
    (`locked_until`, up to `hand_off_until`, the call's own bound under `task::timeout`), so one
    runner calls it at a time; a server that dies mid-call leaves the matchup to fail at its
@@ -340,8 +353,9 @@ WengLin::new() .beta(f64)
 - **A result applies once**: its key (`result_key`, such as laravel-game-server's match id) is
   inserted first into `matchmaking_results`, unique on `(organization_id, queue, result_key)`;
   a repeat writes nothing and answers `applied: false` with the named players' ratings as they
-  are, so laravel-game-server's at-least-once `MatchCompleted` can feed it. MySQL's default
-  collation compares keys without case, so keys that differ only in case are one result there.
+  are, so laravel-game-server's at-least-once `MatchCompleted` can feed it. Keys and player ids
+  have a binary collation on MySQL and MariaDB, whose default ignores case and accents: with it,
+  "Bob" and "bob" were one player there, and "Match-1" and "match-1" one result.
 - **Two results of one player at once are both applied**: in the result's transaction, the
   players' rating rows are written first if missing, in player id order, by an upsert that
   changes nothing, then locked `FOR UPDATE` one statement each in player id order, read,
@@ -356,8 +370,10 @@ WengLin::new() .beta(f64)
   or for Elo the sum of the pairs' changes, each from the rating before the result. A lower place
   wins; an equal place is a draw. Elo writes `deviation` and `volatility` as 0.
 - `UnknownQueue` first; then `Invalid` for no players, a team of no players (a team's mean needs
-  one), one team, a place of 0, a player twice, or a key that's empty, over 128 characters or has
-  a control character (the developer's message gives the key's length, not the key).
+  one), one team, a place of 0, a player twice, more than 100 players (a matchup's most: each
+  player is rated against every other team with every row locked), or a key that's empty, over
+  128 characters or has a control character (the developer's message gives the key's length, not
+  the key).
 - A result is written at the microsecond, as the databases keep it, so its answer is what a read
   or a repeat answers.
 - With the `game-server` feature (later step), a listener on laravel-game-server's
@@ -369,7 +385,7 @@ WengLin::new() .beta(f64)
 GET {MATCHMAKING_PATH}/tickets/{ticket}            the signed-in player's ticket, or 404 unknown_ticket
 200 {"data": {"id": "01k7..", "queue": "ranked-2v2", "status": "assigned", "reason": null,
               "players": ["7", "9"], "regions": ["eu"], "created_at": "..", "expires_at": "..",
-              "matchup": {"id": "01k7..", "region": "eu", "teams": [{"players": ["7", "9"], "rating": 1512.0}, ..],
+              "matchup": {"id": "01k7..", "region": "eu", "teams": [{"players": ["7", "9"]}, ..],
                           "connection": {"address": "203.0.113.7", "ports": {"game": 7777}},
                           "seat": {"token": "v1...."}}}}
 404 {"message": "We can't find that ticket.", "error": "unknown_ticket", "ticket_id": ".."}
@@ -388,6 +404,9 @@ testing::assert_queued(&user, queue), assert_matched, assert_not_queued
   ULID, is `404 unknown_ticket`, so ids can't be probed. A player sees their own `seat` alone.
   `matchup` is `null` unless the ticket is `matched` or `assigned`; `connection` and `seat` are
   `null` until it's assigned, a stable shape for typed clients. A guest is laravel's own `401`.
+- The teams are their players alone, in the route and the broadcast: a team's rating is in
+  duels the opponent's exact rating, which apps usually keep hidden (the security review, the
+  owner's call). The answer is `Cache-Control: no-store`, so no browser or proxy keeps a seat.
 - Polling is the baseline; broadcasting is an extra (Laravel Rust's Reverb server is local-only;
   production needs a Pusher-protocol server). `TicketUpdated { player, ticket }` is broadcast
   per player when their ticket is matched, assigned, sent back to searching or expires, with the
@@ -448,11 +467,11 @@ Every table has `organization_id` (`0` without the `organization` feature) first
 
 | Table | One row per | Columns | Indexes |
 | --- | --- | --- | --- |
-| `matchmaking_tickets` | player of a ticket (a party's rows share `ticket_id`) | `id`, `ticket_id` ULID, `organization_id`, `queue`, `player_id`, `queued` (1 or NULL), `status`, `reason`, `size`, `player_rating`, `rating`, `regions` JSON, `properties` JSON, `matchup_id` ULID, `team`, `expires_at`, `matched_at`, `ended_at`, timestamps | unique `(organization_id, queue, player_id, queued)`; `(ticket_id)`; `(organization_id, queue, status, created_at)`; `(queue, status, organization_id)`; `(matchup_id)`; `(ended_at)` |
+| `matchmaking_tickets` | player of a ticket (a party's rows share `ticket_id`) | `id`, `ticket_id` ULID, `organization_id`, `queue`, `player_id` (binary on MySQL), `queued` (1 or NULL), `status`, `reason`, `size`, `player_rating`, `rating`, `regions` JSON, `properties` JSON, `matchup_id` ULID, `team`, `expires_at`, `matched_at`, `ended_at`, timestamps | unique `(organization_id, queue, player_id, queued)`; `(ticket_id)`; `(organization_id, queue, status, created_at)`; `(queue, status, organization_id)`; `(matchup_id)`; `(ended_at)` |
 | `matchmaking_matchups` | matchup | `id` ULID, `organization_id`, `queue`, `status`, `region`, `teams` JSON, `players` JSON, `tickets` JSON, `properties` JSON, `connection` JSON, `seats` (encrypted), `hand_off_attempts`, `hand_off_until`, `locked_until`, `last_error`, `found_at`, `assigned_at`, timestamps | `(organization_id, queue, status, found_at)`; `(created_at)` |
 | `matchmaking_queues` | queue and organization: the matcher's lease | `id`, `organization_id`, `queue`, `runner`, `locked_until`, `runs`, `last_run_at` | unique `(organization_id, queue)` |
-| `matchmaking_ratings` | player and queue | `id`, `organization_id`, `queue`, `player_id`, `rating`, `deviation`, `volatility`, `games`, timestamps | unique `(organization_id, queue, player_id)` |
-| `matchmaking_results` | result applied to the ratings | `id`, `organization_id`, `queue`, `result_key`, `created_at` | unique `(organization_id, queue, result_key)`; `(created_at)` |
+| `matchmaking_ratings` | player and queue | `id`, `organization_id`, `queue`, `player_id` (binary on MySQL), `rating`, `deviation`, `volatility`, `games`, timestamps | unique `(organization_id, queue, player_id)` |
+| `matchmaking_results` | result applied to the ratings | `id`, `organization_id`, `queue`, `result_key` (binary on MySQL), `created_at` | unique `(organization_id, queue, result_key)`; `(created_at)` |
 | `matchmaking_outbox` | event of a matchup | `id`, `matchup_id` ULID, `event` (`found`, `assigned`), `attempts`, `locked_until`, `published_at`, `last_error`, `created_at` | unique `(matchup_id, event)`; `(published_at, id)` |
 
 ## Race-free on any number of app servers (owner's rule 4)
@@ -465,6 +484,7 @@ Every table has `organization_id` (`0` without the `organization` feature) first
 | A cancel races the matcher's claim | Both are conditional `UPDATE`s on `searching`: one wins; the claim must count every row, so it rolls back, or the cancel is `AlreadyMatched` | `src/models/ticket.rs`, `tests/matcher.rs`, `tests/distributed.rs` |
 | Two app servers match the same tickets | The queue's lease, and under it the counted claim, which rolls a second claim back | `src/models/matcher.rs`, `tests/matcher.rs`, `tests/distributed.rs` |
 | A hand-off on two servers at once | The matchup's own lease; the hand-off keyed by `matchup.id` | `src/models/matcher.rs` |
+| A queue's hand-off added or removed by a deploy while matchups wait | Only open tickets fail; a join ends a matchup no hand-off will place | `tests/security.rs` |
 | An assignment races its matchup's failure | Both conditional on `found`, and the assignment counts its tickets' rows | `src/models/matcher.rs` |
 | An event published by two servers | The outbox row's 60 s claim, then `published_at` | `tests/matcher.rs`, `tests/distributed.rs` |
 | Two results of one player at once | Rating rows written by an upsert that changes nothing, then locked in player id order inside each result's transaction | `tests/ratings.rs`, `tests/distributed.rs` |

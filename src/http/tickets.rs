@@ -3,7 +3,7 @@
 
 use laravel::auth::{Authenticatable, Authenticate, Authenticated, RequestGuard};
 use laravel::container::Registrar;
-use laravel::http::{Json, MiddlewareGroup};
+use laravel::http::{IntoResponse, Json, MiddlewareGroup, Response};
 use laravel::routing::Params;
 use serde_json::{Value, json};
 
@@ -45,12 +45,12 @@ fn uri(app: &Registrar) -> String {
 }
 
 /// `GET {path}/tickets/{ticket}`: the ticket, to a player on it, with its matchup once it's
-/// matched and their own seat once it's assigned. Any other id, a ULID or not, is
-/// `404 unknown_ticket`, so ids can't be probed.
+/// matched and their own seat once it's assigned, which no cache may keep. Any other id, a ULID
+/// or not, is `404 unknown_ticket`, so ids can't be probed.
 async fn show<U: Matchable + Authenticatable>(
     Params(id): Params<String>,
     Authenticated(player): Authenticated<U>,
-) -> laravel::Result<Json<Value>> {
+) -> laravel::Result<Response> {
     let player = player_id(&player);
     let ticket = match id.parse() {
         Ok(ticket) => Ticket::find(ticket).await?,
@@ -60,15 +60,17 @@ async fn show<U: Matchable + Authenticatable>(
         .filter(|ticket| ticket.players.contains(&player))
         .ok_or(Error::UnknownTicket { ticket_id: id })?;
     let matchup = ticket.matchup().await?;
-    Ok(Json(
-        json!({ "data": ticket.shown(matchup.as_ref(), Some(&player)) }),
-    ))
+    Ok(
+        Json(json!({ "data": ticket.shown(matchup.as_ref(), Some(&player)) }))
+            .with_header("cache-control", "no-store"),
+    )
 }
 
 impl Ticket {
     /// The ticket as its players see it: the route's `data`, and the broadcast's `ticket`. While
     /// it's `matched` or `assigned` it has its `matchup`, which is that one, with
-    /// `seat_of`'s own seat when it's given; the broadcast gives none.
+    /// `seat_of`'s own seat when it's given; the broadcast gives none. Its teams are their players
+    /// alone: a team's rating is the app's to show or keep.
     pub(crate) fn shown(&self, matchup: Option<&Matchup>, seat_of: Option<&str>) -> Value {
         let in_matchup = matches!(self.status, TicketStatus::Matched | TicketStatus::Assigned);
         let matchup = matchup
@@ -77,7 +79,11 @@ impl Ticket {
                 let mut shown = json!({
                     "id": matchup.id,
                     "region": matchup.region,
-                    "teams": matchup.teams.0,
+                    "teams": matchup
+                        .teams
+                        .iter()
+                        .map(|team| json!({ "players": team.players }))
+                        .collect::<Vec<_>>(),
                     "connection": matchup.connection,
                 });
                 if let Some(player) = seat_of {

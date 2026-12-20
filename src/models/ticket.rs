@@ -377,9 +377,9 @@ mod tests {
     use laravel::db;
 
     use super::*;
-    use crate::common::{Cluster, cluster, error, user};
+    use crate::common::{Busy, Cluster, cluster, cluster_of, error, user};
     use crate::models::join::ATTEMPTS;
-    use crate::{Matchmaking, MatchmakingError, Party};
+    use crate::{Matchmaking, MatchmakingError, MatchmakingServiceProvider, Party, Queue};
 
     /// Claims `teams` for a new matchup in a transaction of its own, rolled back when the claim
     /// falls short: whether it committed.
@@ -411,7 +411,14 @@ mod tests {
 
     #[tokio::test]
     async fn a_claim_puts_every_row_of_its_tickets_on_their_teams_or_nothing() {
-        let cluster = cluster(1).await;
+        // A matched ticket is open in a queue with a hand-off, and closed in one without.
+        let cluster = cluster_of(
+            1,
+            MatchmakingServiceProvider::new()
+                .queue(Queue::define("ranked-2v2").teams(2, 2).hand_off(Busy))
+                .queue(Queue::define("duel").teams(2, 1)),
+        )
+        .await;
         let party = cluster
             .on(0, async || {
                 Matchmaking::queue("ranked-2v2")
