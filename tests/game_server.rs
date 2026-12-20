@@ -615,13 +615,21 @@ async fn a_match_the_app_allocated_with_a_matchups_id_isnt_the_matchups_unless_i
         })
         .await;
     // The app's own allocations with each matchup's id as the key, which its players see: the same
-    // players on other teams, and the same teams with another session.
+    // players on other teams with the matchup's session, and the same teams with another session.
     for (matchup, swapped) in matchups.iter().zip([true, false]) {
         let (red, blue) = (&matchup.teams[0].players, &matchup.teams[1].players);
-        let (one, two) = if swapped {
-            (vec![&red[0], &blue[0]], vec![&red[1], &blue[1]])
+        let (one, two, session) = if swapped {
+            (
+                vec![&red[0], &blue[0]],
+                vec![&red[1], &blue[1]],
+                matchup.properties.clone(),
+            )
         } else {
-            (red.iter().collect(), blue.iter().collect())
+            (
+                red.iter().collect(),
+                blue.iter().collect(),
+                json!({ "map": "theirs" }),
+            )
         };
         let key = matchup.id.to_string();
         cluster
@@ -631,7 +639,7 @@ async fn a_match_the_app_allocated_with_a_matchups_id_isnt_the_matchups_unless_i
                     .allocation_key(key)
                     .team("1", one)
                     .team("2", two)
-                    .session(json!({ "map": "theirs" }))
+                    .session(session)
                     .await
                     .unwrap()
             })
