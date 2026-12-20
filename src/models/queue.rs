@@ -334,7 +334,6 @@ impl Queues {
     }
 
     /// Every queue, by name.
-    #[expect(dead_code, reason = "step 2's matcher runs each")]
     pub(crate) fn all(&self) -> Vec<Arc<Queue>> {
         let mut queues: Vec<_> = self.0.values().cloned().collect();
         queues.sort_by(|a, b| a.name.cmp(&b.name));

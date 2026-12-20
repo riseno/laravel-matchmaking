@@ -64,7 +64,6 @@ pub trait HandOff: Send + Sync + 'static {
 
 /// A [`HandOff`] behind a pointer, as a queue keeps it.
 pub(crate) trait DynHandOff: Send + Sync {
-    #[expect(dead_code, reason = "step 2's matcher calls it")]
     fn hand_off<'a>(
         &'a self,
         matchup: &'a Matchup,

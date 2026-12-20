@@ -294,10 +294,6 @@ impl Ticket {
 /// transaction, and roll back when it answers `false`: a ticket was cancelled, expired or claimed
 /// by another run since it was read, so the counts fell short of `rows`, every row of every
 /// ticket. In a queue without a hand-off `matched` is final, so `closes` frees the players.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "step 2's matcher claims with it")
-)]
 pub(crate) async fn claim(
     organization_id: i64,
     teams: &[Vec<Ulid>],
