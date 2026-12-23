@@ -1,6 +1,6 @@
 [package]
 name = "laravel-matchmaking"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.99"
 description = "Matchmaking for Laravel Rust: queues defined in code, players and parties matched by skill rating and region with rules that widen as they wait, one open ticket per player, a matcher that never puts one ticket in two matches on any number of app servers, a hand-off to where the match plays, and Glicko-2, Elo or Weng-Lin ratings."
@@ -25,9 +25,9 @@ game-server = ["dep:laravel-game-server"]
 organization = ["dep:laravel-organization", "laravel-game-server?/organization"]
 
 [dependencies]
-laravel = { package = "laravel-rust", version = "=0.4.0", default-features = false, features = ["database"] }
-laravel-game-server = { version = "0.1.1", optional = true }
-laravel-organization = { version = "0.3", optional = true }
+laravel = { package = "laravel-rust", version = "=0.5.0", default-features = false, features = ["database"] }
+laravel-game-server = { version = "0.2", optional = true }
+laravel-organization = { version = "0.5", optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # Glicko-2, Elo and Weng-Lin; no dependencies of its own.
@@ -36,7 +36,7 @@ thiserror = "2"
 tracing = "0.1"
 
 [dev-dependencies]
-laravel = { package = "laravel-rust", version = "=0.4.0", default-features = false, features = ["database-sqlite"] }
+laravel = { package = "laravel-rust", version = "=0.5.0", default-features = false, features = ["database-sqlite"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 # A match server's check of the join tokens a seat carries, on the ring that laravel-rust builds.
 laravel-game-server-client = { version = "0.1.1", default-features = false, features = ["ring"] }

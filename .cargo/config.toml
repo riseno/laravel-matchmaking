@@ -1,4 +1,0 @@
-[env]
-# Debug builds only: Laravel Rust 0.4's schedule:run, and large transaction bodies, need more
-# than the 2 MB default stack of a test thread.
-RUST_MIN_STACK = "4194304"

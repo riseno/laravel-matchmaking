@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.2.0
+
+Released on 2026-12-23, for Laravel Rust 0.5. For Laravel Rust 0.4, stay on 0.1.
+
+- **Laravel Rust 0.5.0**: `laravel-rust` is `=0.5.0`; the `game-server` feature needs
+  laravel-game-server 0.2 and the `organization` feature laravel-organization 0.5 (they were 0.1
+  and 0.3). No public API of this crate changed.
+- **Writes outside a transaction**: Laravel 0.5 runs a write again after a dropped connection, so
+  one the database already committed can apply twice. The lease takes (a queue's run, a matchup's
+  hand-off, an outbox row's publish) are conditional, so a repeat finds the lease held and skips
+  that run; it counts one `runs` or `attempts` and goes out again when the lease ends. Every other
+  write outside a transaction is a conditional update, an `insert_or_ignore` or an upsert, so a
+  repeat changes nothing.
+- **Removed `RUST_MIN_STACK`** from `.cargo/config.toml` and CI: Laravel 0.5 keeps large futures
+  off the stack of a debug build, and the suite passes without it on SQLite, PostgreSQL and MySQL.
+
 ## 0.1.0
 
 Released on 2026-12-20, the first release, on Laravel Rust 0.4.

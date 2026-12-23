@@ -79,8 +79,11 @@ in [the API sketch](docs/api-sketch.md).
 
 ```toml
 [dependencies]
-laravel-matchmaking = "0.1"                 # features: game-server, organization
+laravel-matchmaking = "0.2"                 # features: game-server, organization
 ```
+
+laravel-matchmaking 0.2 is for laravel-rust 0.5 (`game-server` needs laravel-game-server 0.2 and
+`organization` needs laravel-organization 0.5); 0.1 is for laravel-rust 0.4.
 
 ```rust,no_run
 # use laravel::Application;
