@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.3.0
+
+Released on 2026-12-27, for Laravel Rust 0.7. For Laravel Rust 0.5, stay on 0.2.
+
+- **Laravel Rust 0.7.0**, skipping 0.6: `laravel-rust` is `=0.7.0`; the `game-server` feature needs
+  laravel-game-server 0.3 and the `organization` feature laravel-organization 0.6. No public API of
+  this crate changed, and there are no migrations: it built on 0.7.0 as it was.
+- **Upgrading**: move the application to Laravel Rust 0.7.0 with its upgrade guide, its 0.6.0
+  section first, with the releases of those packages above, and set `laravel-matchmaking = "0.3"`.
+
 ## 0.2.0
 
 Released on 2026-12-23, for Laravel Rust 0.5. For Laravel Rust 0.4, stay on 0.1.
